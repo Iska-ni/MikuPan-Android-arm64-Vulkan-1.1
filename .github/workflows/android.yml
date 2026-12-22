@@ -60,7 +60,7 @@ jobs:
           fi
           echo "FF_LIB=$PWD/$LIB" >> "$GITHUB_ENV"
           echo "FF_INC=$PWD/$(dirname "$(dirname "$HDR")")" >> "$GITHUB_ENV"
-      - name: Add crash and error logging
+      - name: Add crash logging and touch controls
         run: |
           cat > src/mikupan/host/crashlog.h <<'H_EOF'
           #pragma once
@@ -76,6 +76,7 @@ jobs:
           void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
           bool ShowMessageBox(SDL_MessageBoxFlags flags, const char* title,
                               const char* message, SDL_Window* window);
+          bool ShouldSkipFrame();
           void MarkQuitting();
           void Shutdown(int result);
           }
@@ -102,6 +103,7 @@ jobs:
           void Init(const char*) {}
           void Heartbeat() {}
           void OnEvent(const SDL_Event*) {}
+          bool ShouldSkipFrame() { return false; }
           void Log(const char* fmt, ...)
           {
               va_list args;
@@ -151,6 +153,7 @@ jobs:
           std::atomic<int64_t> g_last_beat_ms{0};
           std::atomic<int> g_main_tid{0};
           std::atomic<bool> g_paused{false};
+          std::atomic<bool> g_unfocused{false};
           std::atomic<bool> g_quitting{false};
           std::atomic<bool> g_stall_dump{false};
           std::atomic<size_t> g_logcat_bytes{0};
@@ -776,7 +779,7 @@ jobs:
                       last_frames = frames;
                   }
 
-                  if (g_paused.load())
+                  if (g_paused.load() || g_unfocused.load())
                   {
                       continue;
                   }
@@ -966,7 +969,23 @@ jobs:
               case SDL_EVENT_DID_ENTER_FOREGROUND:
                   g_last_beat_ms.store(NowMs());
                   g_paused.store(false);
+                  g_unfocused.store(false);
                   Log("lifecycle: app returned to foreground");
+                  break;
+              case SDL_EVENT_WINDOW_FOCUS_LOST:
+              case SDL_EVENT_WINDOW_HIDDEN:
+              case SDL_EVENT_WINDOW_MINIMIZED:
+                  // Stop drawing before Android destroys the surface: acquiring a
+                  // swapchain image on a dying surface crashes the Mali driver.
+                  g_unfocused.store(true);
+                  Log("lifecycle: window lost focus / hidden (rendering paused)");
+                  break;
+              case SDL_EVENT_WINDOW_FOCUS_GAINED:
+              case SDL_EVENT_WINDOW_SHOWN:
+              case SDL_EVENT_WINDOW_RESTORED:
+                  g_last_beat_ms.store(NowMs());
+                  g_unfocused.store(false);
+                  Log("lifecycle: window focused / shown (rendering resumed)");
                   break;
               case SDL_EVENT_LOW_MEMORY:
                   Log("lifecycle: Android reports LOW MEMORY (rss=%ld MB)", ReadRssMb());
@@ -977,6 +996,11 @@ jobs:
               default:
                   break;
               }
+          }
+
+          bool ShouldSkipFrame()
+          {
+              return g_paused.load() || g_unfocused.load();
           }
 
           bool ShowMessageBox(SDL_MessageBoxFlags flags, const char* title,
@@ -1002,6 +1026,513 @@ jobs:
 
           #endif
           CPP_EOF
+          cat > src/mikupan/host/touchpad_api.h <<'TH_EOF'
+          #pragma once
+
+          /// On-screen gamepad for Android: touches drive a virtual SDL gamepad, and the
+          /// UI layer draws the controls (see MikuPan_TouchOverlayDraw).
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+
+          enum
+          {
+              MIKUPAN_TOUCH_STICK = 0,
+              MIKUPAN_TOUCH_FACE = 1,   ///< round button with a PlayStation symbol
+              MIKUPAN_TOUCH_KEY = 2,    ///< rounded rectangle with a text label
+              MIKUPAN_TOUCH_TOGGLE = 3, ///< show / hide the controls
+          };
+
+          typedef struct
+          {
+              int kind;
+              int symbol; ///< face buttons: 0 cross, 1 circle, 2 square, 3 triangle
+              float x;    ///< centre
+              float y;
+              float w;    ///< size (radius for sticks, round buttons: w = h = diameter)
+              float h;
+              float knob_x; ///< sticks: knob offset from the centre
+              float knob_y;
+              int down;
+              char label[8];
+          } MikuPanTouchControl;
+
+          int MikuPanTouch_Active(void);
+          void MikuPanTouch_SetViewport(float width, float height);
+          int MikuPanTouch_Count(void);
+          void MikuPanTouch_Get(int index, MikuPanTouchControl* out);
+          /// Takes an SDL_Event. Returns 1 when the event was used up by the controls.
+          int MikuPanTouch_HandleEvent(const void* sdl_event);
+
+          #ifdef __cplusplus
+          }
+          #endif
+          TH_EOF
+          cat > src/mikupan/host/touchpad.cpp <<'TC_EOF'
+          #include "touchpad_api.h"
+
+          #include "crashlog.h"
+
+          #include <SDL3/SDL.h>
+
+          #include <cmath>
+          #include <cstdio>
+          #include <cstring>
+          #include <map>
+          #include <vector>
+
+          #ifndef __ANDROID__
+
+          extern "C"
+          {
+          int MikuPanTouch_Active(void) { return 0; }
+          void MikuPanTouch_SetViewport(float, float) {}
+          int MikuPanTouch_Count(void) { return 0; }
+          void MikuPanTouch_Get(int, MikuPanTouchControl*) {}
+          int MikuPanTouch_HandleEvent(const void*) { return 0; }
+          }
+
+          #else
+
+          namespace
+          {
+          struct Control
+          {
+              MikuPanTouchControl view;
+              int button = -1;        ///< SDL_GamepadButton, or -1
+              int trigger_axis = -1;  ///< SDL_GamepadAxis of a trigger, or -1
+              float radius = 0.0f;    ///< hit radius (round controls)
+              bool round = true;
+              int fingers = 0;
+          };
+
+          std::vector<Control> g_controls;
+          std::map<SDL_FingerID, int> g_fingers; ///< finger -> control index
+          std::map<SDL_FingerID, std::pair<float, float>> g_finger_pos;
+          SDL_Joystick* g_joystick = nullptr;
+          bool g_joystick_failed = false;
+          bool g_hidden = false;
+          bool g_physical_pad = false;
+          bool g_swallow_mouse = false;
+          float g_width = 0.0f;
+          float g_height = 0.0f;
+          int g_frame = 0;
+          int g_stick_axis[2][2] = {{0, 0}, {0, 0}};
+
+          enum
+          {
+              kLeftStick = 0,
+              kRightStick = 1,
+          };
+
+          void AddFace(float x, float y, float diameter, int symbol, int button)
+          {
+              Control c;
+              c.view.kind = MIKUPAN_TOUCH_FACE;
+              c.view.symbol = symbol;
+              c.view.x = x;
+              c.view.y = y;
+              c.view.w = c.view.h = diameter;
+              c.button = button;
+              c.radius = diameter * 0.62f;
+              g_controls.push_back(c);
+          }
+
+          void AddKey(float x, float y, float w, float h, const char* label, int button,
+                      int trigger_axis)
+          {
+              Control c;
+              c.view.kind = MIKUPAN_TOUCH_KEY;
+              c.view.x = x;
+              c.view.y = y;
+              c.view.w = w;
+              c.view.h = h;
+              std::snprintf(c.view.label, sizeof(c.view.label), "%s", label);
+              c.button = button;
+              c.trigger_axis = trigger_axis;
+              c.round = false;
+              g_controls.push_back(c);
+          }
+
+          void AddStick(float x, float y, float radius)
+          {
+              Control c;
+              c.view.kind = MIKUPAN_TOUCH_STICK;
+              c.view.x = x;
+              c.view.y = y;
+              c.view.w = c.view.h = radius;
+              c.radius = radius * 1.35f;
+              g_controls.push_back(c);
+          }
+
+          void BuildLayout()
+          {
+              g_controls.clear();
+              g_fingers.clear();
+              g_finger_pos.clear();
+              const float u = std::fmin(g_width, g_height);
+
+              // 0: left stick, 1: right stick (indexes used by kLeftStick/kRightStick)
+              AddStick(u * 0.36f, g_height - u * 0.34f, u * 0.19f);
+              AddStick(g_width * 0.5f + u * 0.02f, g_height - u * 0.20f, u * 0.13f);
+
+              const float fx = g_width - u * 0.38f;
+              const float fy = g_height - u * 0.38f;
+              const float d = u * 0.165f;
+              const float b = u * 0.17f;
+              AddFace(fx, fy + d, b, 0, SDL_GAMEPAD_BUTTON_SOUTH);
+              AddFace(fx + d, fy, b, 1, SDL_GAMEPAD_BUTTON_EAST);
+              AddFace(fx - d, fy, b, 2, SDL_GAMEPAD_BUTTON_WEST);
+              AddFace(fx, fy - d, b, 3, SDL_GAMEPAD_BUTTON_NORTH);
+
+              const float kw = u * 0.30f;
+              const float kh = u * 0.13f;
+              AddKey(u * 0.26f, u * 0.09f, kw, kh, "L2", -1, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+              AddKey(u * 0.26f, u * 0.25f, kw, kh, "L1", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1);
+              AddKey(g_width - u * 0.26f, u * 0.09f, kw, kh, "R2", -1,
+                     SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+              AddKey(g_width - u * 0.26f, u * 0.25f, kw, kh, "R1",
+                     SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, -1);
+
+              const float sw = u * 0.24f;
+              const float sh = u * 0.10f;
+              AddKey(g_width * 0.5f - u * 0.15f, u * 0.07f, sw, sh, "SELECT",
+                     SDL_GAMEPAD_BUTTON_BACK, -1);
+              AddKey(g_width * 0.5f + u * 0.15f, u * 0.07f, sw, sh, "START",
+                     SDL_GAMEPAD_BUTTON_START, -1);
+
+              Control t;
+              t.view.kind = MIKUPAN_TOUCH_TOGGLE;
+              t.view.x = g_width * 0.5f;
+              t.view.y = u * 0.20f;
+              t.view.w = t.view.h = u * 0.08f;
+              t.radius = u * 0.06f;
+              g_controls.push_back(t);
+          }
+
+          bool Hit(const Control& c, float px, float py)
+          {
+              if (c.round)
+              {
+                  const float dx = px - c.view.x;
+                  const float dy = py - c.view.y;
+                  return dx * dx + dy * dy <= c.radius * c.radius;
+              }
+              return std::fabs(px - c.view.x) <= c.view.w * 0.5f
+                     && std::fabs(py - c.view.y) <= c.view.h * 0.5f;
+          }
+
+          void EnsureJoystick()
+          {
+              if (g_joystick || g_joystick_failed)
+              {
+                  return;
+              }
+              SDL_VirtualJoystickDesc desc;
+              SDL_INIT_INTERFACE(&desc);
+              desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+              desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+              desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+              desc.name = "MikuPan Touch Controls";
+              const SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+              if (id == 0)
+              {
+                  MikuPanCrashLog::Log("touch controls: cannot create virtual gamepad: %s",
+                                       SDL_GetError());
+                  g_joystick_failed = true;
+                  return;
+              }
+              g_joystick = SDL_OpenJoystick(id);
+              if (!g_joystick)
+              {
+                  MikuPanCrashLog::Log("touch controls: cannot open virtual gamepad: %s",
+                                       SDL_GetError());
+                  g_joystick_failed = true;
+                  return;
+              }
+              // Triggers rest at the bottom of their range.
+              SDL_SetJoystickVirtualAxis(g_joystick, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+              SDL_SetJoystickVirtualAxis(g_joystick, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+              MikuPanCrashLog::Log("touch controls: virtual gamepad ready");
+          }
+
+          void SetStickAxes(int stick, float nx, float ny)
+          {
+              if (!g_joystick)
+              {
+                  return;
+              }
+              const int ax = stick == kLeftStick ? SDL_GAMEPAD_AXIS_LEFTX : SDL_GAMEPAD_AXIS_RIGHTX;
+              const int ay = stick == kLeftStick ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHTY;
+              SDL_SetJoystickVirtualAxis(g_joystick, ax, static_cast<Sint16>(nx * 32767.0f));
+              SDL_SetJoystickVirtualAxis(g_joystick, ay, static_cast<Sint16>(ny * 32767.0f));
+          }
+
+          void SetKey(Control& c, bool down)
+          {
+              c.view.down = down ? 1 : 0;
+              if (!g_joystick)
+              {
+                  return;
+              }
+              if (c.button >= 0)
+              {
+                  SDL_SetJoystickVirtualButton(g_joystick, c.button, down);
+              }
+              if (c.trigger_axis >= 0)
+              {
+                  SDL_SetJoystickVirtualAxis(g_joystick, c.trigger_axis, down ? 32767 : -32768);
+              }
+          }
+
+          void MoveStick(int index, float px, float py)
+          {
+              Control& c = g_controls[index];
+              float dx = px - c.view.x;
+              float dy = py - c.view.y;
+              const float r = c.view.w;
+              const float len = std::sqrt(dx * dx + dy * dy);
+              if (len > r)
+              {
+                  dx = dx / len * r;
+                  dy = dy / len * r;
+              }
+              c.view.knob_x = dx;
+              c.view.knob_y = dy;
+              c.view.down = 1;
+              SetStickAxes(index, dx / r, dy / r);
+          }
+
+          void ReleaseControl(int index)
+          {
+              Control& c = g_controls[index];
+              if (c.view.kind == MIKUPAN_TOUCH_STICK)
+              {
+                  c.view.knob_x = c.view.knob_y = 0.0f;
+                  c.view.down = 0;
+                  SetStickAxes(index, 0.0f, 0.0f);
+              }
+              else if (c.view.kind != MIKUPAN_TOUCH_TOGGLE)
+              {
+                  SetKey(c, false);
+              }
+          }
+
+          void ReleaseAll()
+          {
+              for (size_t i = 0; i < g_controls.size(); ++i)
+              {
+                  ReleaseControl(static_cast<int>(i));
+              }
+              g_fingers.clear();
+              g_finger_pos.clear();
+          }
+
+          void RefreshPhysicalPads()
+          {
+              bool found = false;
+              int count = 0;
+              SDL_JoystickID* ids = SDL_GetGamepads(&count);
+              if (ids)
+              {
+                  for (int i = 0; i < count; ++i)
+                  {
+                      if (!SDL_IsJoystickVirtual(ids[i]))
+                      {
+                          found = true;
+                      }
+                  }
+                  SDL_free(ids);
+              }
+              if (found != g_physical_pad)
+              {
+                  g_physical_pad = found;
+                  MikuPanCrashLog::Log("touch controls: %s",
+                                       found ? "hidden, a real gamepad is connected"
+                                             : "shown, no real gamepad connected");
+                  if (found)
+                  {
+                      ReleaseAll();
+                  }
+              }
+          }
+
+          } // namespace
+
+          extern "C"
+          {
+
+          int MikuPanTouch_Active(void)
+          {
+              return !g_physical_pad && g_width > 0.0f && !g_controls.empty();
+          }
+
+          void MikuPanTouch_SetViewport(float width, float height)
+          {
+              if (width <= 0.0f || height <= 0.0f)
+              {
+                  return;
+              }
+              if (std::fabs(width - g_width) > 0.5f || std::fabs(height - g_height) > 0.5f)
+              {
+                  g_width = width;
+                  g_height = height;
+                  ReleaseAll();
+                  BuildLayout();
+              }
+              if ((g_frame++ % 60) == 0)
+              {
+                  RefreshPhysicalPads();
+              }
+              if (!g_physical_pad)
+              {
+                  EnsureJoystick();
+              }
+          }
+
+          int MikuPanTouch_Count(void)
+          {
+              if (g_hidden)
+              {
+                  return g_controls.empty() ? 0 : 1;
+              }
+              return static_cast<int>(g_controls.size());
+          }
+
+          void MikuPanTouch_Get(int index, MikuPanTouchControl* out)
+          {
+              if (!out)
+              {
+                  return;
+              }
+              if (g_hidden)
+              {
+                  index = static_cast<int>(g_controls.size()) - 1; // only the toggle
+              }
+              if (index < 0 || index >= static_cast<int>(g_controls.size()))
+              {
+                  std::memset(out, 0, sizeof(*out));
+                  return;
+              }
+              *out = g_controls[index].view;
+          }
+
+          int MikuPanTouch_HandleEvent(const void* raw)
+          {
+              const SDL_Event* e = static_cast<const SDL_Event*>(raw);
+              if (!e)
+              {
+                  return 0;
+              }
+
+              switch (e->type)
+              {
+              case SDL_EVENT_MOUSE_MOTION:
+              case SDL_EVENT_MOUSE_BUTTON_DOWN:
+              case SDL_EVENT_MOUSE_BUTTON_UP:
+              {
+                  const SDL_MouseID which = e->type == SDL_EVENT_MOUSE_MOTION
+                                                ? e->motion.which
+                                                : e->button.which;
+                  if (which != SDL_TOUCH_MOUSEID || !g_swallow_mouse)
+                  {
+                      return 0;
+                  }
+                  if (e->type == SDL_EVENT_MOUSE_BUTTON_UP)
+                  {
+                      g_swallow_mouse = false;
+                  }
+                  return 1; // a finger on the controls must not also click the menus
+              }
+              case SDL_EVENT_WINDOW_FOCUS_LOST:
+                  ReleaseAll();
+                  return 0;
+              default:
+                  break;
+              }
+
+              if (!MikuPanTouch_Active())
+              {
+                  return 0;
+              }
+
+              if (e->type == SDL_EVENT_FINGER_DOWN)
+              {
+                  const float px = e->tfinger.x * g_width;
+                  const float py = e->tfinger.y * g_height;
+                  const bool primary = g_finger_pos.empty() && g_fingers.empty();
+                  g_finger_pos[e->tfinger.fingerID] = {px, py};
+                  for (int i = static_cast<int>(g_controls.size()) - 1; i >= 0; --i)
+                  {
+                      Control& c = g_controls[i];
+                      if (g_hidden && c.view.kind != MIKUPAN_TOUCH_TOGGLE)
+                      {
+                          continue;
+                      }
+                      if (!Hit(c, px, py))
+                      {
+                          continue;
+                      }
+                      if (c.view.kind == MIKUPAN_TOUCH_TOGGLE)
+                      {
+                          g_hidden = !g_hidden;
+                          if (g_hidden)
+                          {
+                              ReleaseAll();
+                          }
+                      }
+                      else if (c.view.kind == MIKUPAN_TOUCH_STICK)
+                      {
+                          MoveStick(i, px, py);
+                      }
+                      else
+                      {
+                          SetKey(c, true);
+                      }
+                      g_fingers[e->tfinger.fingerID] = i;
+                      if (primary)
+                      {
+                          g_swallow_mouse = true;
+                      }
+                      return 1;
+                  }
+                  return 0;
+              }
+
+              if (e->type == SDL_EVENT_FINGER_MOTION)
+              {
+                  auto it = g_fingers.find(e->tfinger.fingerID);
+                  if (it == g_fingers.end())
+                  {
+                      return 0;
+                  }
+                  if (g_controls[it->second].view.kind == MIKUPAN_TOUCH_STICK)
+                  {
+                      MoveStick(it->second, e->tfinger.x * g_width, e->tfinger.y * g_height);
+                  }
+                  return 1;
+              }
+
+              if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED)
+              {
+                  g_finger_pos.erase(e->tfinger.fingerID);
+                  auto it = g_fingers.find(e->tfinger.fingerID);
+                  if (it == g_fingers.end())
+                  {
+                      return 0;
+                  }
+                  ReleaseControl(it->second);
+                  g_fingers.erase(it);
+                  return 1;
+              }
+
+              return 0;
+          }
+
+          } // extern "C"
+
+          #endif
+          TC_EOF
           python3 - <<'PATCH_EOF'
           import re, sys
 
@@ -1017,13 +1548,13 @@ jobs:
           def host_main(s):
               a = '#include "mikupan_version.h"\n'
               need(s, a, "version include")
-              s = s.replace(a, a + '#include "crashlog.h"\n')
+              s = s.replace(a, a + '#include "crashlog.h"\n#include "touchpad_api.h"\n')
               a = "    game_argv = argv;\n"
               need(s, a, "game_argv assignment")
               s = s.replace(a, a + "    MikuPanCrashLog::Init(MIKUPAN_GIT_DESCRIBE);\n")
               a = "SDL_AppResult SDL_AppEvent(void*, SDL_Event* event)\n{\n"
               need(s, a, "SDL_AppEvent")
-              s = s.replace(a, a + "    MikuPanCrashLog::OnEvent(event);\n")
+              s = s.replace(a, a + "    MikuPanCrashLog::OnEvent(event);\n    if (MikuPanTouch_HandleEvent(event))\n    {\n        return SDL_APP_CONTINUE;\n    }\n")
               a = "SDL_AppResult SDL_AppIterate(void*)\n{\n"
               need(s, a, "SDL_AppIterate")
               s = s.replace(a, a + "    MikuPanCrashLog::Heartbeat();\n")
@@ -1033,13 +1564,16 @@ jobs:
               a = "    SDL_Quit();\n}"
               need(s, a, "SDL_Quit in SDL_AppQuit")
               s = s.replace(a, "    MikuPanCrashLog::Shutdown(static_cast<int>(result));\n" + a)
+              a = "    const SDL_AppResult result = engine->iterate(engine_state);\n"
+              need(s, a, "engine iterate call")
+              s = s.replace(a, "    if (MikuPanCrashLog::ShouldSkipFrame())\n    {\n        SDL_Delay(30);\n        return SDL_APP_CONTINUE;\n    }\n" + a)
               s = s.replace("SDL_ShowSimpleMessageBox(", "MikuPanCrashLog::ShowMessageBox(")
               return s
 
           def cmake(s):
               a = "        src/mikupan/host/asset_check.cpp\n"
               need(s, a, "host source list")
-              return s.replace(a, a + "        src/mikupan/host/crashlog.cpp\n")
+              return s.replace(a, a + "        src/mikupan/host/crashlog.cpp\n        src/mikupan/host/touchpad.cpp\n")
 
           def manifest(s):
               a = '<uses-permission android:name="android.permission.VIBRATE" />'
@@ -1094,6 +1628,266 @@ jobs:
               return s
 
 
+
+          def bake(s):
+              # Texture baking compares each colour texture with its black & white copy
+              # and aborts the whole load on a mismatch. Log the first mismatches, and on
+              # Android keep going (that texture just loses its black & white mode).
+              start = "BwMatch CompareBlackWhite(const std::vector<uint8_t>& colour,"
+              need(s, start, "CompareBlackWhite")
+              i = s.index(start)
+              j = s.index("    return same ? BwMatch::kSame : BwMatch::kGray;", i)
+              body = s[i:j]
+              if body.count("return BwMatch::kOther;") != 2:
+                  sys.exit("PATCH FAILED: CompareBlackWhite changed")
+              body = body.replace("""        if (mono[i + 3] != colour[i + 3])
+                  {
+                      return BwMatch::kOther;""", """        if (mono[i + 3] != colour[i + 3])
+                  {
+                      MikuPanBwDebug("alpha", i, colour, mono);
+                      return MIKUPAN_BW_MISMATCH;""")
+              body = body.replace("""            if (d < -1 || d > 1)
+                      {
+                          return BwMatch::kOther;""", """            if (d < -1 || d > 1)
+                      {
+                          MikuPanBwDebug("gray", i, colour, mono);
+                          return MIKUPAN_BW_MISMATCH;""")
+              if body.count("MIKUPAN_BW_MISMATCH") != 2:
+                  sys.exit("PATCH FAILED: CompareBlackWhite body not recognised")
+              helper = """#ifdef __ANDROID__
+          extern "C" int __android_log_print(int prio, const char* tag, const char* fmt, ...);
+          #define MIKUPAN_BW_MISMATCH BwMatch::kSame
+          static void MikuPanBwDebug(const char* what, size_t i,
+                                     const std::vector<uint8_t>& colour,
+                                     const std::vector<uint8_t>& mono)
+          {
+              static int shown = 0;
+              if (shown++ < 8)
+              {
+                  __android_log_print(5, "MikuPanBw",
+                      "%s mismatch at texel %zu of %zu: colour=%u,%u,%u,%u mono=%u,%u,%u,%u",
+                      what, i / 4, colour.size() / 4,
+                      colour[i], colour[i + 1], colour[i + 2], colour[i + 3],
+                      mono[i], mono[i + 1], mono[i + 2], mono[i + 3]);
+              }
+          }
+          #else
+          #define MIKUPAN_BW_MISMATCH BwMatch::kOther
+          static void MikuPanBwDebug(const char*, size_t, const std::vector<uint8_t>&,
+                                     const std::vector<uint8_t>&) {}
+          #endif
+
+          """
+              return s[:i] + helper + body + s[j:]
+
+
+          def xbox(s):
+              # SDL has no folder dialog on Android, so the Import button did nothing.
+              # Import from /storage/emulated/0/MikuPan/xbox instead (the app has
+              # "All files access"); the import screen reports it if the folder is empty.
+              a = "    SDL_ShowOpenFolderDialog(XboxFolderPicked, nullptr, MikuPan_GetUiWindow(),"
+              need(s, a, "Xbox folder dialog")
+              s = s.replace(a, """#ifdef __ANDROID__
+              {
+                  const char* android_dir = "/storage/emulated/0/MikuPan/xbox";
+                  std::error_code android_ec;
+                  std::filesystem::create_directories(android_dir, android_ec);
+                  const char* android_list[] = {android_dir, nullptr};
+                  XboxFolderPicked(nullptr, android_list, 0);
+                  return;
+              }
+          #endif
+          """ + a)
+              inc = '#include "mikupan/io/mikupan_xbox_costume.h"\n'
+              need(s, inc, "xbox include")
+              return s.replace(inc, inc + "#include <filesystem>\n#include <system_error>\n")
+
+
+          DRAW_CODE = """
+          void MikuPan_TouchOverlayDraw(void)
+          {
+              ImGuiIO& io = ImGui::GetIO();
+              MikuPanTouch_SetViewport(io.DisplaySize.x, io.DisplaySize.y);
+              if (!MikuPanTouch_Active())
+              {
+                  return;
+              }
+              ImDrawList* dl = ImGui::GetForegroundDrawList();
+              ImFont* font = ImGui::GetFont();
+              const float u = io.DisplaySize.x < io.DisplaySize.y ? io.DisplaySize.x
+                                                                  : io.DisplaySize.y;
+              const float th = u * 0.006f;
+              const int count = MikuPanTouch_Count();
+              for (int i = 0; i < count; ++i)
+              {
+                  MikuPanTouchControl c;
+                  MikuPanTouch_Get(i, &c);
+                  const ImU32 line = IM_COL32(255, 255, 255, c.down ? 215 : 110);
+                  const ImU32 fill = IM_COL32(255, 255, 255, c.down ? 70 : 22);
+                  const ImVec2 mid(c.x, c.y);
+                  if (c.kind == MIKUPAN_TOUCH_STICK)
+                  {
+                      dl->AddCircleFilled(mid, c.w, fill, 48);
+                      dl->AddCircle(mid, c.w, line, 48, th);
+                      dl->AddCircleFilled(ImVec2(c.x + c.knob_x, c.y + c.knob_y),
+                                          c.w * 0.42f, line, 32);
+                  }
+                  else if (c.kind == MIKUPAN_TOUCH_FACE)
+                  {
+                      const float r = c.w * 0.5f;
+                      const float s = r * 0.42f;
+                      dl->AddCircleFilled(mid, r, fill, 32);
+                      dl->AddCircle(mid, r, line, 32, th);
+                      if (c.symbol == 0)
+                      {
+                          dl->AddLine(ImVec2(c.x - s, c.y - s), ImVec2(c.x + s, c.y + s), line, th);
+                          dl->AddLine(ImVec2(c.x - s, c.y + s), ImVec2(c.x + s, c.y - s), line, th);
+                      }
+                      else if (c.symbol == 1)
+                      {
+                          dl->AddCircle(mid, s, line, 24, th);
+                      }
+                      else if (c.symbol == 2)
+                      {
+                          dl->AddRect(ImVec2(c.x - s, c.y - s), ImVec2(c.x + s, c.y + s), line,
+                                      0.0f, 0, th);
+                      }
+                      else
+                      {
+                          dl->AddTriangle(ImVec2(c.x, c.y - s * 1.1f),
+                                          ImVec2(c.x + s * 1.1f, c.y + s * 0.8f),
+                                          ImVec2(c.x - s * 1.1f, c.y + s * 0.8f), line, th);
+                      }
+                  }
+                  else if (c.kind == MIKUPAN_TOUCH_KEY)
+                  {
+                      const ImVec2 p0(c.x - c.w * 0.5f, c.y - c.h * 0.5f);
+                      const ImVec2 p1(c.x + c.w * 0.5f, c.y + c.h * 0.5f);
+                      dl->AddRectFilled(p0, p1, fill, c.h * 0.3f);
+                      dl->AddRect(p0, p1, line, c.h * 0.3f, 0, th);
+                      const float fs = c.h * 0.42f;
+                      const float tw = (float) strlen(c.label) * fs * 0.55f;
+                      dl->AddText(font, fs, ImVec2(c.x - tw * 0.5f, c.y - fs * 0.5f), line, c.label);
+                  }
+                  else
+                  {
+                      dl->AddCircle(mid, c.w * 0.5f, line, 24, th);
+                      dl->AddCircleFilled(mid, c.w * 0.14f, line, 12);
+                  }
+              }
+          }
+          """
+
+          def ui_cpp(s):
+              inc = '#include "mikupan/rendering/mikupan_gpu.h"\n'
+              need(s, inc, "gpu include")
+              s = s.replace(inc, inc + '#include "mikupan/host/touchpad_api.h"\n#include <cstring>\n', 1)
+              a = "void MikuPan_ImGui_ImplProcessEvent(SDL_Event* event)\n{\n    ImGui_ImplSDL3_ProcessEvent(event);\n}\n"
+              need(s, a, "ImGui process event")
+              return s.replace(a, a + DRAW_CODE)
+
+          def ui_c(s):
+              a = "void MikuPan_ImGui_ImplRenderDrawData(void);\n"
+              need(s, a, "ImGui render decl")
+              s = s.replace(a, a + "void MikuPan_TouchOverlayDraw(void);\n", 1)
+              a = "void MikuPan_RenderUi(void)\n{\n    igRender();\n"
+              need(s, a, "MikuPan_RenderUi")
+              return s.replace(a, "void MikuPan_RenderUi(void)\n{\n    MikuPan_TouchOverlayDraw();\n    igRender();\n")
+
+
+          ISO_HELPER = """#ifdef __ANDROID__
+          /* Android: look for the disc image in /storage/emulated/0/MikuPan (the app
+             has "All files access"). Also repairs a saved path that lost its folder,
+             like "primary%3AMikuPan%2Fgame.iso". Returns true when an image mounted. */
+          static std::string MikuPan_PercentDecode(const std::string& text)
+          {
+              std::string out;
+              for (size_t i = 0; i < text.size(); ++i)
+              {
+                  if (text[i] == '%' && i + 2 < text.size()
+                      && std::isxdigit((unsigned char) text[i + 1])
+                      && std::isxdigit((unsigned char) text[i + 2]))
+                  {
+                      out += (char) std::strtol(text.substr(i + 1, 2).c_str(), nullptr, 16);
+                      i += 2;
+                  }
+                  else
+                  {
+                      out += text[i];
+                  }
+              }
+              return out;
+          }
+
+          static bool MikuPan_TryAndroidDiscFolder(const char* saved, std::string* error)
+          {
+              std::vector<std::string> candidates;
+              if (saved[0] != '\\0')
+              {
+                  candidates.push_back(saved);
+                  std::string decoded = MikuPan_PercentDecode(saved);
+                  if (decoded.rfind("primary:", 0) == 0)
+                  {
+                      decoded = "/storage/emulated/0/" + decoded.substr(8);
+                  }
+                  else if (decoded.rfind("/", 0) != 0)
+                  {
+                      decoded = "/storage/emulated/0/MikuPan/" + decoded;
+                  }
+                  candidates.push_back(decoded);
+              }
+
+              const char* folders[] = {"/storage/emulated/0/MikuPan",
+                                       "/storage/emulated/0/Documents/MikuPan"};
+              for (const char* folder : folders)
+              {
+                  std::error_code ec;
+                  std::vector<std::string> found;
+                  for (std::filesystem::directory_iterator it(folder, ec), end;
+                       !ec && it != end; it.increment(ec))
+                  {
+                      std::string name = it->path().filename().string();
+                      std::string lower = name;
+                      std::transform(lower.begin(), lower.end(), lower.begin(),
+                                     [](unsigned char ch) { return (char) std::tolower(ch); });
+                      if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".iso") == 0)
+                      {
+                          found.push_back(it->path().string());
+                      }
+                  }
+                  std::sort(found.begin(), found.end());
+                  candidates.insert(candidates.end(), found.begin(), found.end());
+              }
+
+              for (const std::string& candidate : candidates)
+              {
+                  if (MikuPan_DiscImageMount(candidate.c_str(), error))
+                  {
+                      if (candidate != saved && candidate.size() < sizeof(mikupan_configuration.iso_path))
+                      {
+                          std::snprintf(mikupan_configuration.iso_path,
+                                        sizeof(mikupan_configuration.iso_path), "%s",
+                                        candidate.c_str());
+                          synced_disc_image_path = mikupan_configuration.iso_path;
+                      }
+                      return true;
+                  }
+              }
+              return false;
+          }
+          #endif
+
+          """
+
+          def disc(s):
+              a = "/// Keeps the mounted image in step with the configuration."
+              need(s, a, "SyncDiscImage comment")
+              s = s.replace(a, ISO_HELPER + a, 1)
+              a = "    std::string error;\n    if (path[0] == '\\0')\n    {\n        MikuPan_DiscImageUnmount();\n    }\n    else if (!MikuPan_DiscImageMount(path, &error))"
+              need(s, a, "disc mount block")
+              b = "    std::string error;\n#ifdef __ANDROID__\n    if (MikuPan_TryAndroidDiscFolder(path, &error))\n    {\n        return;\n    }\n#endif\n    if (path[0] == '\\0')\n    {\n        MikuPan_DiscImageUnmount();\n    }\n    else if (!MikuPan_DiscImageMount(path, &error))"
+              return s.replace(a, b, 1)
+
           def assets(s):
               # On Android the base path is empty, so "resources/..." was looked up as a
               # normal file (it is inside the APK). Read it through SDL's asset IO.
@@ -1103,6 +1897,11 @@ jobs:
 
           edit("src/mikupan/host/main.cpp", host_main)
           edit("src/mikupan/io/mikupan_file.cpp", assets)
+          edit("src/mikupan/io/mikupan_file.cpp", disc)
+          edit("src/mikupan/ui/mikupan_ui.cpp", ui_cpp)
+          edit("src/mikupan/ui/mikupan_ui_c.cpp", ui_c)
+          edit("src/mikupan/ui/mikupan_rml_options.cpp", xbox)
+          edit("src/mikupan/bake/mikupan_bake.cpp", bake)
           edit("src/mikupan/rendering/mikupan_gpu.cpp", gpu)
           edit("CMakeLists.txt", cmake)
           edit("android/AndroidManifest.xml.in", manifest)
