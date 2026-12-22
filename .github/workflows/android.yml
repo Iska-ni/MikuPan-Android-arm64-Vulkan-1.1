@@ -1052,7 +1052,49 @@ jobs:
               need(s, a, "application tag")
               return s.replace(a, a + '        android:requestLegacyExternalStorage="true"\n')
 
+
+          def gpu(s):
+              helper = """#ifdef __ANDROID__
+          /* Mali GPUs often lack shaderClipDistance. SDL requires it by default, which
+             makes SDL_GPU reject the whole GPU. The game's shaders never use it. */
+          static SDL_GPUDevice* MikuPan_CreateDeviceAndroid(bool debug, const char* name)
+          {
+          #ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN
+              SDL_PropertiesID props = SDL_CreateProperties();
+              SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
+              SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+              SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+              if (name != NULL)
+              {
+                  SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, name);
+              }
+              SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
+              SDL_DestroyProperties(props);
+              return device;
+          #else
+              return SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, name);
+          #endif
+          }
+          #define MIKUPAN_CREATE_GPU_DEVICE(debug, name) MikuPan_CreateDeviceAndroid(debug, name)
+          #else
+          #define MIKUPAN_CREATE_GPU_DEVICE(debug, name) \\
+              SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, name)
+          #endif
+
+          """
+              a = "int MikuPan_GPUInit(SDL_Window* window"
+              need(s, a, "MikuPan_GPUInit")
+              s = s.replace(a, helper + a)
+              for old, new in (
+                  ("SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, requested)", "MIKUPAN_CREATE_GPU_DEVICE(debug, requested)"),
+                  ("SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, NULL)", "MIKUPAN_CREATE_GPU_DEVICE(debug, NULL)"),
+              ):
+                  need(s, old, old)
+                  s = s.replace(old, new)
+              return s
+
           edit("src/mikupan/host/main.cpp", host_main)
+          edit("src/mikupan/rendering/mikupan_gpu.cpp", gpu)
           edit("CMakeLists.txt", cmake)
           edit("android/AndroidManifest.xml.in", manifest)
           print("crash logging patch applied")
