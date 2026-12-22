@@ -1057,6 +1057,20 @@ jobs:
               char label[8];
           } MikuPanTouchControl;
 
+          typedef struct
+          {
+              int mode;        ///< 0 auto (hide while a real gamepad is connected), 1 always, 2 off
+              float opacity;   ///< 0.2 .. 1.0
+              float size;      ///< 0.7 .. 1.4
+              int right_stick; ///< show the right stick
+              int mirror;      ///< swap the left and right sides
+          } MikuPanTouchSettings;
+
+          MikuPanTouchSettings* MikuPanTouch_Settings(void);
+          /// Call after changing a setting: rebuilds the layout and saves the file.
+          void MikuPanTouch_SettingsChanged(void);
+          void MikuPanTouch_SettingsReset(void);
+
           int MikuPanTouch_Active(void);
           void MikuPanTouch_SetViewport(float width, float height);
           int MikuPanTouch_Count(void);
@@ -1079,12 +1093,18 @@ jobs:
           #include <cstdio>
           #include <cstring>
           #include <map>
+          #include <string>
           #include <vector>
 
           #ifndef __ANDROID__
 
+          static MikuPanTouchSettings g_stub_settings = {0, 0.6f, 1.0f, 1, 0};
+
           extern "C"
           {
+          MikuPanTouchSettings* MikuPanTouch_Settings(void) { return &g_stub_settings; }
+          void MikuPanTouch_SettingsChanged(void) {}
+          void MikuPanTouch_SettingsReset(void) {}
           int MikuPanTouch_Active(void) { return 0; }
           void MikuPanTouch_SetViewport(float, float) {}
           int MikuPanTouch_Count(void) { return 0; }
@@ -1104,8 +1124,11 @@ jobs:
               float radius = 0.0f;    ///< hit radius (round controls)
               bool round = true;
               int fingers = 0;
+              bool hidden = false;
           };
 
+          MikuPanTouchSettings g_settings = {0, 0.6f, 1.0f, 1, 0};
+          bool g_settings_loaded = false;
           std::vector<Control> g_controls;
           std::map<SDL_FingerID, int> g_fingers; ///< finger -> control index
           std::map<SDL_FingerID, std::pair<float, float>> g_finger_pos;
@@ -1165,37 +1188,91 @@ jobs:
               g_controls.push_back(c);
           }
 
+          std::string SettingsPath()
+          {
+              const char* dir = SDL_GetAndroidInternalStoragePath();
+              return std::string(dir ? dir : "") + "/touch_controls.cfg";
+          }
+
+          void ClampSettings()
+          {
+              if (g_settings.mode < 0 || g_settings.mode > 2) g_settings.mode = 0;
+              g_settings.opacity = std::fmin(1.0f, std::fmax(0.2f, g_settings.opacity));
+              g_settings.size = std::fmin(1.4f, std::fmax(0.7f, g_settings.size));
+              g_settings.right_stick = g_settings.right_stick ? 1 : 0;
+              g_settings.mirror = g_settings.mirror ? 1 : 0;
+          }
+
+          void LoadSettings()
+          {
+              g_settings_loaded = true;
+              FILE* f = std::fopen(SettingsPath().c_str(), "r");
+              if (!f)
+              {
+                  return;
+              }
+              int mode = g_settings.mode, right = g_settings.right_stick, mirror = g_settings.mirror;
+              float opacity = g_settings.opacity, size = g_settings.size;
+              if (std::fscanf(f, "mode=%d opacity=%f size=%f right_stick=%d mirror=%d", &mode,
+                              &opacity, &size, &right, &mirror) == 5)
+              {
+                  g_settings.mode = mode;
+                  g_settings.opacity = opacity;
+                  g_settings.size = size;
+                  g_settings.right_stick = right;
+                  g_settings.mirror = mirror;
+                  ClampSettings();
+              }
+              std::fclose(f);
+          }
+
+          void SaveSettings()
+          {
+              FILE* f = std::fopen(SettingsPath().c_str(), "w");
+              if (!f)
+              {
+                  return;
+              }
+              std::fprintf(f, "mode=%d opacity=%.2f size=%.2f right_stick=%d mirror=%d\n",
+                           g_settings.mode, g_settings.opacity, g_settings.size,
+                           g_settings.right_stick, g_settings.mirror);
+              std::fclose(f);
+          }
+
           void BuildLayout()
           {
               g_controls.clear();
               g_fingers.clear();
               g_finger_pos.clear();
               const float u = std::fmin(g_width, g_height);
+              const float k = g_settings.size;
 
-              // 0: left stick, 1: right stick (indexes used by kLeftStick/kRightStick)
-              AddStick(u * 0.36f, g_height - u * 0.34f, u * 0.19f);
-              AddStick(g_width * 0.5f + u * 0.02f, g_height - u * 0.20f, u * 0.13f);
+              // 0: left stick, 1: right stick (the index is the stick number)
+              AddStick(u * 0.36f, g_height - u * 0.34f, u * 0.19f * k);
+              AddStick(g_width * 0.5f + u * 0.02f, g_height - u * 0.20f, u * 0.13f * k);
+              g_controls[1].hidden = !g_settings.right_stick;
 
               const float fx = g_width - u * 0.38f;
               const float fy = g_height - u * 0.38f;
-              const float d = u * 0.165f;
-              const float b = u * 0.17f;
+              const float d = u * 0.165f * k;
+              const float b = u * 0.17f * k;
               AddFace(fx, fy + d, b, 0, SDL_GAMEPAD_BUTTON_SOUTH);
               AddFace(fx + d, fy, b, 1, SDL_GAMEPAD_BUTTON_EAST);
               AddFace(fx - d, fy, b, 2, SDL_GAMEPAD_BUTTON_WEST);
               AddFace(fx, fy - d, b, 3, SDL_GAMEPAD_BUTTON_NORTH);
 
-              const float kw = u * 0.30f;
-              const float kh = u * 0.13f;
+              const float kw = u * 0.30f * k;
+              const float kh = u * 0.13f * k;
               AddKey(u * 0.26f, u * 0.09f, kw, kh, "L2", -1, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
-              AddKey(u * 0.26f, u * 0.25f, kw, kh, "L1", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1);
+              AddKey(u * 0.26f, u * 0.25f * (0.6f + 0.4f * k), kw, kh, "L1",
+                     SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1);
               AddKey(g_width - u * 0.26f, u * 0.09f, kw, kh, "R2", -1,
                      SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
-              AddKey(g_width - u * 0.26f, u * 0.25f, kw, kh, "R1",
+              AddKey(g_width - u * 0.26f, u * 0.25f * (0.6f + 0.4f * k), kw, kh, "R1",
                      SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, -1);
 
-              const float sw = u * 0.24f;
-              const float sh = u * 0.10f;
+              const float sw = u * 0.24f * k;
+              const float sh = u * 0.10f * k;
               AddKey(g_width * 0.5f - u * 0.15f, u * 0.07f, sw, sh, "SELECT",
                      SDL_GAMEPAD_BUTTON_BACK, -1);
               AddKey(g_width * 0.5f + u * 0.15f, u * 0.07f, sw, sh, "START",
@@ -1208,10 +1285,22 @@ jobs:
               t.view.w = t.view.h = u * 0.08f;
               t.radius = u * 0.06f;
               g_controls.push_back(t);
+
+              if (g_settings.mirror)
+              {
+                  for (Control& c : g_controls)
+                  {
+                      c.view.x = g_width - c.view.x;
+                  }
+              }
           }
 
           bool Hit(const Control& c, float px, float py)
           {
+              if (c.hidden)
+              {
+                  return false;
+              }
               if (c.round)
               {
                   const float dx = px - c.view.x;
@@ -1362,9 +1451,43 @@ jobs:
           extern "C"
           {
 
+          MikuPanTouchSettings* MikuPanTouch_Settings(void)
+          {
+              if (!g_settings_loaded)
+              {
+                  LoadSettings();
+              }
+              return &g_settings;
+          }
+
+          void MikuPanTouch_SettingsChanged(void)
+          {
+              ClampSettings();
+              SaveSettings();
+              if (g_width > 0.0f)
+              {
+                  ReleaseAll();
+                  BuildLayout();
+              }
+          }
+
+          void MikuPanTouch_SettingsReset(void)
+          {
+              g_settings = {0, 0.6f, 1.0f, 1, 0};
+              MikuPanTouch_SettingsChanged();
+          }
+
           int MikuPanTouch_Active(void)
           {
-              return !g_physical_pad && g_width > 0.0f && !g_controls.empty();
+              if (!g_settings_loaded)
+              {
+                  LoadSettings();
+              }
+              if (g_settings.mode == 2 || g_width <= 0.0f || g_controls.empty())
+              {
+                  return 0;
+              }
+              return (g_settings.mode == 1 || !g_physical_pad) ? 1 : 0;
           }
 
           void MikuPanTouch_SetViewport(float width, float height)
@@ -1372,6 +1495,10 @@ jobs:
               if (width <= 0.0f || height <= 0.0f)
               {
                   return;
+              }
+              if (!g_settings_loaded)
+              {
+                  LoadSettings();
               }
               if (std::fabs(width - g_width) > 0.5f || std::fabs(height - g_height) > 0.5f)
               {
@@ -1384,7 +1511,7 @@ jobs:
               {
                   RefreshPhysicalPads();
               }
-              if (!g_physical_pad)
+              if (MikuPanTouch_Active())
               {
                   EnsureJoystick();
               }
@@ -1396,7 +1523,12 @@ jobs:
               {
                   return g_controls.empty() ? 0 : 1;
               }
-              return static_cast<int>(g_controls.size());
+              int n = 0;
+              for (const Control& c : g_controls)
+              {
+                  n += c.hidden ? 0 : 1;
+              }
+              return n;
           }
 
           void MikuPanTouch_Get(int index, MikuPanTouchControl* out)
@@ -1408,6 +1540,20 @@ jobs:
               if (g_hidden)
               {
                   index = static_cast<int>(g_controls.size()) - 1; // only the toggle
+              }
+              if (!g_hidden)
+              {
+                  int seen = -1;
+                  int found = -1;
+                  for (size_t i = 0; i < g_controls.size(); ++i)
+                  {
+                      if (!g_controls[i].hidden && ++seen == index)
+                      {
+                          found = static_cast<int>(i);
+                          break;
+                      }
+                  }
+                  index = found;
               }
               if (index < 0 || index >= static_cast<int>(g_controls.size()))
               {
@@ -1722,8 +1868,9 @@ jobs:
               {
                   MikuPanTouchControl c;
                   MikuPanTouch_Get(i, &c);
-                  const ImU32 line = IM_COL32(255, 255, 255, c.down ? 215 : 110);
-                  const ImU32 fill = IM_COL32(255, 255, 255, c.down ? 70 : 22);
+                  const float op = MikuPanTouch_Settings()->opacity;
+                  const ImU32 line = IM_COL32(255, 255, 255, (int) (255.0f * op * (c.down ? 1.0f : 0.75f)));
+                  const ImU32 fill = IM_COL32(255, 255, 255, (int) (80.0f * op * (c.down ? 1.0f : 0.4f)));
                   const ImVec2 mid(c.x, c.y);
                   if (c.kind == MIKUPAN_TOUCH_STICK)
                   {
@@ -1888,6 +2035,82 @@ jobs:
               b = "    std::string error;\n#ifdef __ANDROID__\n    if (MikuPan_TryAndroidDiscFolder(path, &error))\n    {\n        return;\n    }\n#endif\n    if (path[0] == '\\0')\n    {\n        MikuPan_DiscImageUnmount();\n    }\n    else if (!MikuPan_DiscImageMount(path, &error))"
               return s.replace(a, b, 1)
 
+
+          TOUCH_PAGE = """#ifdef __ANDROID__
+          static std::string TouchPercent(float v)
+          {
+              char text[16];
+              std::snprintf(text, sizeof(text), "%d%%", (int) (v * 100.0f + 0.5f));
+              return text;
+          }
+
+          Page TouchPage(void)
+          {
+              Page page{"touch", "Touch", {}};
+              std::vector<Row>& rows = page.rows;
+
+              rows.push_back(Heading("On-Screen Controls"));
+              rows.push_back(Choice(
+                  "Display",
+                  Fixed("Auto hides the controls while a gamepad is connected."),
+                  {"Auto", "Always", "Off"},
+                  [] { return MikuPanTouch_Settings()->mode; },
+                  [](int v) {
+                      MikuPanTouch_Settings()->mode = v;
+                      MikuPanTouch_SettingsChanged();
+                  }));
+              rows.push_back(Slider(
+                  "Opacity", Fixed("How see-through the controls are."), 0.2f, 1.0f, 0.05f,
+                  [] { return MikuPanTouch_Settings()->opacity; },
+                  [](float v) {
+                      MikuPanTouch_Settings()->opacity = v;
+                      MikuPanTouch_SettingsChanged();
+                  },
+                  TouchPercent));
+              rows.push_back(Slider(
+                  "Size", Fixed("How big the sticks and buttons are."), 0.7f, 1.4f, 0.05f,
+                  [] { return MikuPanTouch_Settings()->size; },
+                  [](float v) {
+                      MikuPanTouch_Settings()->size = v;
+                      MikuPanTouch_SettingsChanged();
+                  },
+                  TouchPercent));
+
+              rows.push_back(Heading("Layout"));
+              rows.push_back(Toggle(
+                  "Right Stick", Fixed("Show the right stick (aiming the camera)."),
+                  [] { return MikuPanTouch_Settings()->right_stick != 0; },
+                  [](bool on) {
+                      MikuPanTouch_Settings()->right_stick = on ? 1 : 0;
+                      MikuPanTouch_SettingsChanged();
+                  }));
+              rows.push_back(Toggle(
+                  "Left-Handed", Fixed("Swap the two sides of the screen."),
+                  [] { return MikuPanTouch_Settings()->mirror != 0; },
+                  [](bool on) {
+                      MikuPanTouch_Settings()->mirror = on ? 1 : 0;
+                      MikuPanTouch_SettingsChanged();
+                  }));
+              rows.push_back(Action(
+                  "Reset", Fixed("Put every touch setting back to its default."), "Reset",
+                  [] { MikuPanTouch_SettingsReset(); }));
+              return page;
+          }
+          #endif
+
+          """
+
+          def touch_tab(s):
+              inc = '#include "mikupan/mikupan_i18n.h"\n'
+              need(s, inc, "i18n include")
+              s = s.replace(inc, inc + '#include "mikupan/host/touchpad_api.h"\n', 1)
+              a = "Page SpecialPage(void)\n{"
+              need(s, a, "SpecialPage")
+              s = s.replace(a, TOUCH_PAGE + a, 1)
+              a = "    g_opt.pages.push_back(SpecialPage());\n"
+              need(s, a, "page list")
+              return s.replace(a, "#ifdef __ANDROID__\n    g_opt.pages.push_back(TouchPage());\n#endif\n" + a, 1)
+
           def assets(s):
               # On Android the base path is empty, so "resources/..." was looked up as a
               # normal file (it is inside the APK). Read it through SDL's asset IO.
@@ -1897,6 +2120,7 @@ jobs:
 
           edit("src/mikupan/host/main.cpp", host_main)
           edit("src/mikupan/io/mikupan_file.cpp", assets)
+          edit("src/mikupan/ui/mikupan_rml_options.cpp", touch_tab)
           edit("src/mikupan/io/mikupan_file.cpp", disc)
           edit("src/mikupan/ui/mikupan_ui.cpp", ui_cpp)
           edit("src/mikupan/ui/mikupan_ui_c.cpp", ui_c)
