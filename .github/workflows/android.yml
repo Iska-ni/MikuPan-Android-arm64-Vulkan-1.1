@@ -1093,7 +1093,16 @@ jobs:
                   s = s.replace(old, new)
               return s
 
+
+          def assets(s):
+              # On Android the base path is empty, so "resources/..." was looked up as a
+              # normal file (it is inside the APK). Read it through SDL's asset IO.
+              a = "        || MikuPan_IsAndroidContentUriString(path)\n#endif\n"
+              need(s, a, "Android asset path check")
+              return s.replace(a, "        || MikuPan_IsAndroidContentUriString(path)\n        || path.rfind(\"resources/\", 0) == 0\n#endif\n")
+
           edit("src/mikupan/host/main.cpp", host_main)
+          edit("src/mikupan/io/mikupan_file.cpp", assets)
           edit("src/mikupan/rendering/mikupan_gpu.cpp", gpu)
           edit("CMakeLists.txt", cmake)
           edit("android/AndroidManifest.xml.in", manifest)
