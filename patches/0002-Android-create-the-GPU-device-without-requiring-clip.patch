@@ -1,0 +1,68 @@
+From 6a4d63d08d5963d72a61dd54525082034d1b15d3 Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Tue, 22 Dec 2026 23:57:09 +0000
+Subject: [PATCH 2/7] Android: create the GPU device without requiring clip
+ distance (Mali GPUs lack it)
+
+---
+ src/mikupan/rendering/mikupan_gpu.cpp | 31 +++++++++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/src/mikupan/rendering/mikupan_gpu.cpp b/src/mikupan/rendering/mikupan_gpu.cpp
+index d7286d5..f3559ca 100644
+--- a/src/mikupan/rendering/mikupan_gpu.cpp
++++ b/src/mikupan/rendering/mikupan_gpu.cpp
+@@ -1036,6 +1036,33 @@ static void CreateFallbackTexture(void)
+     SDL_ReleaseGPUTransferBuffer(g_device, transfer);
+ }
+ 
++#ifdef __ANDROID__
++/* Mali GPUs often lack shaderClipDistance. SDL requires it by default, which
++   makes SDL_GPU reject the whole GPU. The game's shaders never use it. */
++static SDL_GPUDevice* MikuPan_CreateDeviceAndroid(bool debug, const char* name)
++{
++#ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN
++    SDL_PropertiesID props = SDL_CreateProperties();
++    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
++    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
++    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
++    if (name != NULL)
++    {
++        SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, name);
++    }
++    SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
++    SDL_DestroyProperties(props);
++    return device;
++#else
++    return SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, name);
++#endif
++}
++#define MIKUPAN_CREATE_GPU_DEVICE(debug, name) MikuPan_CreateDeviceAndroid(debug, name)
++#else
++#define MIKUPAN_CREATE_GPU_DEVICE(debug, name) \
++    SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, name)
++#endif
++
+ int MikuPan_GPUInit(SDL_Window* window, int vsync, int hdr_enabled,
+                     const char* gpu_driver, int gpu_debug)
+ {
+@@ -1045,14 +1072,14 @@ int MikuPan_GPUInit(SDL_Window* window, int vsync, int hdr_enabled,
+     const char* requested =
+         (gpu_driver != NULL && gpu_driver[0] != '\0') ? gpu_driver : NULL;
+     g_device =
+-        SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, requested);
++        MIKUPAN_CREATE_GPU_DEVICE(debug, requested);
+     if (g_device == NULL && requested != NULL)
+     {
+         info_log(
+             "Could not create SDL_GPU device with driver '%s' (%s), "
+             "falling back to automatic selection",
+             requested, SDL_GetError());
+-        g_device = SDL_CreateGPUDevice(MIKUPAN_GPU_SHADER_FORMATS, debug, NULL);
++        g_device = MIKUPAN_CREATE_GPU_DEVICE(debug, NULL);
+     }
+ 
+     if (g_device == NULL)
+-- 
+2.43.0
+

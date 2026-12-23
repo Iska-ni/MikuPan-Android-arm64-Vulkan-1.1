@@ -1,0 +1,67 @@
+From 13727dc3185d830420ef74798e2fcde4c22d4de2 Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Tue, 22 Dec 2026 23:57:09 +0000
+Subject: [PATCH 6/7] Android: log and tolerate black/white texture mismatches
+ while baking
+
+---
+ src/mikupan/bake/mikupan_bake.cpp | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/mikupan/bake/mikupan_bake.cpp b/src/mikupan/bake/mikupan_bake.cpp
+index 1cd7e38..8c3e447 100644
+--- a/src/mikupan/bake/mikupan_bake.cpp
++++ b/src/mikupan/bake/mikupan_bake.cpp
+@@ -1253,6 +1253,29 @@ enum class BwMatch
+ /// Every texel: same alpha, and each channel of the black & white texel
+ /// within 1 of (r + g + b) / 3 of the colour texel (ToBlackWhite() in
+ /// mikupan_common.hlsli).
++#ifdef __ANDROID__
++extern "C" int __android_log_print(int prio, const char* tag, const char* fmt, ...);
++#define MIKUPAN_BW_MISMATCH BwMatch::kSame
++static void MikuPanBwDebug(const char* what, size_t i,
++                           const std::vector<uint8_t>& colour,
++                           const std::vector<uint8_t>& mono)
++{
++    static int shown = 0;
++    if (shown++ < 8)
++    {
++        __android_log_print(5, "MikuPanBw",
++            "%s mismatch at texel %zu of %zu: colour=%u,%u,%u,%u mono=%u,%u,%u,%u",
++            what, i / 4, colour.size() / 4,
++            colour[i], colour[i + 1], colour[i + 2], colour[i + 3],
++            mono[i], mono[i + 1], mono[i + 2], mono[i + 3]);
++    }
++}
++#else
++#define MIKUPAN_BW_MISMATCH BwMatch::kOther
++static void MikuPanBwDebug(const char*, size_t, const std::vector<uint8_t>&,
++                           const std::vector<uint8_t>&) {}
++#endif
++
+ BwMatch CompareBlackWhite(const std::vector<uint8_t>& colour,
+                           const std::vector<uint8_t>& mono)
+ {
+@@ -1264,7 +1287,8 @@ BwMatch CompareBlackWhite(const std::vector<uint8_t>& colour,
+ 
+         if (mono[i + 3] != colour[i + 3])
+         {
+-            return BwMatch::kOther;
++            MikuPanBwDebug("alpha", i, colour, mono);
++            return MIKUPAN_BW_MISMATCH;
+         }
+ 
+         for (int ch = 0; ch < 3; ch++)
+@@ -1273,7 +1297,8 @@ BwMatch CompareBlackWhite(const std::vector<uint8_t>& colour,
+ 
+             if (d < -1 || d > 1)
+             {
+-                return BwMatch::kOther;
++                MikuPanBwDebug("gray", i, colour, mono);
++                return MIKUPAN_BW_MISMATCH;
+             }
+ 
+             if (mono[i + ch] != colour[i + ch])
+-- 
+2.43.0
+

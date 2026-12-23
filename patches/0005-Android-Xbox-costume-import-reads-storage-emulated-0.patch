@@ -1,0 +1,43 @@
+From af1a68e31ea794971cc410271f65b9845617c7d8 Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Tue, 22 Dec 2026 23:57:09 +0000
+Subject: [PATCH 5/7] Android: Xbox costume import reads
+ /storage/emulated/0/MikuPan/xbox (no folder picker)
+
+---
+ src/mikupan/ui/mikupan_rml_options.cpp | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/mikupan/ui/mikupan_rml_options.cpp b/src/mikupan/ui/mikupan_rml_options.cpp
+index 2b3981e..fdd79db 100644
+--- a/src/mikupan/ui/mikupan_rml_options.cpp
++++ b/src/mikupan/ui/mikupan_rml_options.cpp
+@@ -12,6 +12,8 @@
+ #include "mikupan/io/mikupan_undub.h"
+ #include "mikupan/io/mikupan_finder_gyro.h"
+ #include "mikupan/io/mikupan_xbox_costume.h"
++#include <filesystem>
++#include <system_error>
+ #include "mikupan/gameplay/mikupan_item_icon_hud.h"
+ #include "mikupan/mikupan_i18n.h"
+ #include "mikupan/host/touchpad_api.h"
+@@ -1579,6 +1581,16 @@ void ChooseXboxFolder(void)
+         return;
+     }
+     g_xbox_pick.open = true;
++#ifdef __ANDROID__
++    {
++        const char* android_dir = "/storage/emulated/0/MikuPan/xbox";
++        std::error_code android_ec;
++        std::filesystem::create_directories(android_dir, android_ec);
++        const char* android_list[] = {android_dir, nullptr};
++        XboxFolderPicked(nullptr, android_list, 0);
++        return;
++    }
++#endif
+     SDL_ShowOpenFolderDialog(XboxFolderPicked, nullptr, MikuPan_GetUiWindow(),
+                              g_xbox_pick.last.empty() ? nullptr : g_xbox_pick.last.c_str(),
+                              false);
+-- 
+2.43.0
+

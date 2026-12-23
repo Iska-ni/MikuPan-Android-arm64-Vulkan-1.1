@@ -1,0 +1,119 @@
+From 23ab49ae5820070c6a5d82e1b674e86001b2d601 Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Tue, 22 Dec 2026 23:57:09 +0000
+Subject: [PATCH 4/7] Android: find the disc image in
+ /storage/emulated/0/MikuPan and repair broken saved paths
+
+---
+ src/mikupan/io/mikupan_file.cpp | 88 +++++++++++++++++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/src/mikupan/io/mikupan_file.cpp b/src/mikupan/io/mikupan_file.cpp
+index ce0d323..2775f3d 100644
+--- a/src/mikupan/io/mikupan_file.cpp
++++ b/src/mikupan/io/mikupan_file.cpp
+@@ -452,6 +452,88 @@ static bool MikuPan_PathHasContent(const std::string& path)
+     return !error && file_size > 0;
+ }
+ 
++#ifdef __ANDROID__
++/* Android: look for the disc image in /storage/emulated/0/MikuPan (the app
++   has "All files access"). Also repairs a saved path that lost its folder,
++   like "primary%3AMikuPan%2Fgame.iso". Returns true when an image mounted. */
++static std::string MikuPan_PercentDecode(const std::string& text)
++{
++    std::string out;
++    for (size_t i = 0; i < text.size(); ++i)
++    {
++        if (text[i] == '%' && i + 2 < text.size()
++            && std::isxdigit((unsigned char) text[i + 1])
++            && std::isxdigit((unsigned char) text[i + 2]))
++        {
++            out += (char) std::strtol(text.substr(i + 1, 2).c_str(), nullptr, 16);
++            i += 2;
++        }
++        else
++        {
++            out += text[i];
++        }
++    }
++    return out;
++}
++
++static bool MikuPan_TryAndroidDiscFolder(const char* saved, std::string* error)
++{
++    std::vector<std::string> candidates;
++    if (saved[0] != '\0')
++    {
++        candidates.push_back(saved);
++        std::string decoded = MikuPan_PercentDecode(saved);
++        if (decoded.rfind("primary:", 0) == 0)
++        {
++            decoded = "/storage/emulated/0/" + decoded.substr(8);
++        }
++        else if (decoded.rfind("/", 0) != 0)
++        {
++            decoded = "/storage/emulated/0/MikuPan/" + decoded;
++        }
++        candidates.push_back(decoded);
++    }
++
++    const char* folders[] = {"/storage/emulated/0/MikuPan",
++                             "/storage/emulated/0/Documents/MikuPan"};
++    for (const char* folder : folders)
++    {
++        std::error_code ec;
++        std::vector<std::string> found;
++        for (std::filesystem::directory_iterator it(folder, ec), end;
++             !ec && it != end; it.increment(ec))
++        {
++            std::string name = it->path().filename().string();
++            std::string lower = name;
++            std::transform(lower.begin(), lower.end(), lower.begin(),
++                           [](unsigned char ch) { return (char) std::tolower(ch); });
++            if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".iso") == 0)
++            {
++                found.push_back(it->path().string());
++            }
++        }
++        std::sort(found.begin(), found.end());
++        candidates.insert(candidates.end(), found.begin(), found.end());
++    }
++
++    for (const std::string& candidate : candidates)
++    {
++        if (MikuPan_DiscImageMount(candidate.c_str(), error))
++        {
++            if (candidate != saved && candidate.size() < sizeof(mikupan_configuration.iso_path))
++            {
++                std::snprintf(mikupan_configuration.iso_path,
++                              sizeof(mikupan_configuration.iso_path), "%s",
++                              candidate.c_str());
++                synced_disc_image_path = mikupan_configuration.iso_path;
++            }
++            return true;
++        }
++    }
++    return false;
++}
++#endif
++
+ /// Keeps the mounted image in step with the configuration. This runs every
+ /// frame while the data is missing, so a path is only tried once.
+ static void MikuPan_SyncDiscImage()
+@@ -466,6 +548,12 @@ static void MikuPan_SyncDiscImage()
+     disc_image_problem.clear();
+ 
+     std::string error;
++#ifdef __ANDROID__
++    if (MikuPan_TryAndroidDiscFolder(path, &error))
++    {
++        return;
++    }
++#endif
+     if (path[0] == '\0')
+     {
+         MikuPan_DiscImageUnmount();
+-- 
+2.43.0
+

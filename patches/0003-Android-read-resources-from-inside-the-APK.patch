@@ -1,0 +1,24 @@
+From eba13fcfa845198a6091b06de0c93e181b1aed92 Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Tue, 22 Dec 2026 23:57:09 +0000
+Subject: [PATCH 3/7] Android: read resources/ from inside the APK
+
+---
+ src/mikupan/io/mikupan_file.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/mikupan/io/mikupan_file.cpp b/src/mikupan/io/mikupan_file.cpp
+index 4cf16fa..ce0d323 100644
+--- a/src/mikupan/io/mikupan_file.cpp
++++ b/src/mikupan/io/mikupan_file.cpp
+@@ -331,6 +331,7 @@ static bool MikuPan_IsSdlAssetPathString(const std::string& path)
+         || MikuPan_IsPickedPathString(path)
+ #ifdef __ANDROID__
+         || MikuPan_IsAndroidContentUriString(path)
++        || path.rfind("resources/", 0) == 0
+ #endif
+         ;
+ }
+-- 
+2.43.0
+
