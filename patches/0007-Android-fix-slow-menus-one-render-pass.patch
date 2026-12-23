@@ -1,0 +1,21 @@
+diff --git a/src/mikupan/rendering/mikupan_gpu.cpp b/src/mikupan/rendering/mikupan_gpu.cpp
+index f3559ca..e92b1ab 100644
+--- a/src/mikupan/rendering/mikupan_gpu.cpp
++++ b/src/mikupan/rendering/mikupan_gpu.cpp
+@@ -4180,6 +4180,16 @@ void MikuPan_GPUClearDepth(void)
+ 
+ void MikuPan_GPUSetTarget(MikuPan_GPUTarget target, int clear)
+ {
++    /* The menus select the window before every quad they draw. Ending the pass
++     * each time makes a tile-based GPU store and reload the whole screen per
++     * quad, so keep the open one when nothing about the target changes. */
++    if (target == MIKUPAN_GPU_TARGET_WINDOW && !clear && g_target == target
++        && g_target_initialized && g_pass != NULL)
++    {
++        g_target_clear = 0;
++        return;
++    }
++
+     // An empty caster still needs to clear the mask before the receiver samples it.
+     if (g_target == MIKUPAN_GPU_TARGET_SHADOW && g_target_clear)
+     {
