@@ -1,0 +1,57 @@
+diff --git a/src/mikupan/io/mikupan_xbox_costume.cpp b/src/mikupan/io/mikupan_xbox_costume.cpp
+index f2d09f4..60dd7a5 100644
+--- a/src/mikupan/io/mikupan_xbox_costume.cpp
++++ b/src/mikupan/io/mikupan_xbox_costume.cpp
+@@ -124,9 +124,52 @@ std::string BundleName(int index)
+ 
+ constexpr const char *kAnmName = "xbox/m000_miku.anm";
+ 
++#ifdef __ANDROID__
++/// Where the player can see the imported costumes. Survives uninstalling.
++constexpr const char *kSharedDir = "/storage/emulated/0/MikuPan/Costume";
++
++/// Whether the folder can be made and written to, which needs "All files
++/// access". Asked every time, as the player can grant it while the game runs.
++bool SharedDirUsable()
++{
++    const std::string probe = std::string(kSharedDir) + "/.probe";
++    if (!SDL_CreateDirectory(kSharedDir) || !SDL_SaveFile(probe.c_str(), "1", 1))
++    {
++        return false;
++    }
++    SDL_RemovePath(probe.c_str());
++    return true;
++}
++#endif
++
+ std::string UserPath(const std::string &relative)
+ {
+     char path[1024];
++#ifdef __ANDROID__
++    if (SharedDirUsable())
++    {
++        /// "xbox/costumes/a.bin" and "xbox/a.anm" both land in the folder
++        /// itself.
++        const std::string shared = std::string(kSharedDir) + "/"
++                                   + relative.substr(relative.find_last_of('/') + 1);
++        /// Bring over what an earlier version imported into private storage.
++        /// Copied through a .part file so a half copy is never taken as whole.
++        SDL_PathInfo info;
++        if (!SDL_GetPathInfo(shared.c_str(), &info)
++            && MikuPan_ResolveUserPath(relative.c_str(), path, sizeof(path))
++            && SDL_GetPathInfo(path, &info))
++        {
++            const std::string part = shared + ".part";
++            if (!SDL_CopyFile(path, part.c_str())
++                || !SDL_RenamePath(part.c_str(), shared.c_str()))
++            {
++                SDL_RemovePath(part.c_str());
++                return path;
++            }
++        }
++        return shared;
++    }
++#endif
+     if (!MikuPan_ResolveUserPath(relative.c_str(), path, sizeof(path)))
+     {
+         return std::string();
