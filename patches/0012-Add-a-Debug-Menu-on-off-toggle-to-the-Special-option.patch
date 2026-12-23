@@ -1,0 +1,68 @@
+From e23c6e53af425726ba3978be3c49bb5412c4773c Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Wed, 23 Dec 2026 11:02:18 +0000
+Subject: [PATCH 12/12] Add a Debug Menu on/off toggle to the Special options
+ tab
+
+---
+ src/mikupan/ui/mikupan_rml_options.cpp |  8 ++++++++
+ src/mikupan/ui/mikupan_ui.h            |  2 ++
+ src/mikupan/ui/mikupan_ui_c.cpp        | 10 ++++++++++
+ 3 files changed, 20 insertions(+)
+
+diff --git a/src/mikupan/ui/mikupan_rml_options.cpp b/src/mikupan/ui/mikupan_rml_options.cpp
+index 39cb2ff..4d6f2ad 100644
+--- a/src/mikupan/ui/mikupan_rml_options.cpp
++++ b/src/mikupan/ui/mikupan_rml_options.cpp
+@@ -1783,6 +1783,14 @@ Page SpecialPage(void)
+         return status.empty() ? status : T(status.c_str());
+     }));
+ 
++    rows.push_back(Heading("Developer"));
++    rows.push_back(Toggle(
++        "Debug Menu",
++        Fixed("Show the developer menu bar (Settings, Debug, Cheats, Info) at the "
++              "top of the screen. F1 or the gamepad menu shortcut switches it too."),
++        [] { return MikuPan_UiGetDebugMenu() != 0; },
++        [](bool on) { MikuPan_UiSetDebugMenu(on ? 1 : 0); }));
++
+     rows.push_back(Heading("Xbox"));
+     Row costumes = Action(
+         "Xbox Costumes",
+diff --git a/src/mikupan/ui/mikupan_ui.h b/src/mikupan/ui/mikupan_ui.h
+index 6445d35..0af7a85 100644
+--- a/src/mikupan/ui/mikupan_ui.h
++++ b/src/mikupan/ui/mikupan_ui.h
+@@ -16,6 +16,8 @@ MIKUPAN_EXTERN_C {
+ void MikuPan_InitUi(SDL_Window *window);
+ SDL_Window *MikuPan_GetUiWindow(void);
+ int MikuPan_UiIsMenuOpen(void);
++int MikuPan_UiGetDebugMenu(void);
++void MikuPan_UiSetDebugMenu(int visible);
+ void MikuPan_RenderUi(void);
+ void MikuPan_StartFrameUi(void);
+ void MikuPan_DrawUi(void);
+diff --git a/src/mikupan/ui/mikupan_ui_c.cpp b/src/mikupan/ui/mikupan_ui_c.cpp
+index 1281885..2a801ff 100644
+--- a/src/mikupan/ui/mikupan_ui_c.cpp
++++ b/src/mikupan/ui/mikupan_ui_c.cpp
+@@ -56,6 +56,16 @@ int MikuPan_UiIsMenuOpen(void)
+     return show_menu_bar != 0 || MikuPanUiSaves::IsOpen();
+ }
+ 
++int MikuPan_UiGetDebugMenu(void)
++{
++    return show_menu_bar != 0;
++}
++
++void MikuPan_UiSetDebugMenu(int visible)
++{
++    show_menu_bar = visible != 0 ? 1 : 0;
++}
++
+ void MikuPan_InitUi(SDL_Window* window)
+ {
+     ui_window = window;
+-- 
+2.43.0
+

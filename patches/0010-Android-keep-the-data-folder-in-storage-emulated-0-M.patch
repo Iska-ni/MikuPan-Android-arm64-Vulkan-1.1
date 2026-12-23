@@ -1,0 +1,110 @@
+From b3b12cfbed35230dfb0d6eb9dc1aa6b2cc4bb582 Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Wed, 23 Dec 2026 11:02:18 +0000
+Subject: [PATCH 10/12] Android: keep the data folder in
+ /storage/emulated/0/MikuPan/save
+
+---
+ src/mikupan/mikupan_config_ini.cpp | 78 ++++++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+)
+
+diff --git a/src/mikupan/mikupan_config_ini.cpp b/src/mikupan/mikupan_config_ini.cpp
+index 4da6d06..2e0cd94 100644
+--- a/src/mikupan/mikupan_config_ini.cpp
++++ b/src/mikupan/mikupan_config_ini.cpp
+@@ -10,7 +10,9 @@
+ #include <SDL3/SDL_system.h>
+ #endif
+ 
++#include <cstdio>
+ #include <cstring>
++#include <vector>
+ #include <filesystem>
+ #include <fstream>
+ #include <iomanip>
+@@ -685,6 +687,82 @@ MIKUPAN_EXTERN_C void MikuPan_LoadConfiguration(const char *filename)
+         }
+     }
+ 
++#ifdef __ANDROID__
++    {
++        /* Keep the game data in /storage/emulated/0/MikuPan/save (needs "All
++           files access") instead of the app-private Android/data folder.
++           A folder the player chose themselves is left alone. */
++        std::string old_default =
++            SDL_GetAndroidExternalStoragePath() != nullptr
++                ? SDL_GetAndroidExternalStoragePath()
++                : "";
++        std::string current = mikupan_configuration.data_folder;
++        while (!old_default.empty() && old_default.back() == '/')
++        {
++            old_default.pop_back();
++        }
++        while (!current.empty() && current.back() == '/')
++        {
++            current.pop_back();
++        }
++
++        if (current.empty() || (!old_default.empty() && current == old_default))
++        {
++            const std::filesystem::path wanted("/storage/emulated/0/MikuPan/save");
++            std::error_code ec;
++            std::filesystem::create_directories(wanted, ec);
++
++            bool writable = false;
++            if (!ec)
++            {
++                const std::string probe = (wanted / ".write_test").string();
++                FILE *file = std::fopen(probe.c_str(), "wb");
++                if (file != nullptr)
++                {
++                    std::fclose(file);
++                    std::filesystem::remove(probe, ec);
++                    writable = true;
++                }
++            }
++
++            if (writable)
++            {
++                /* One time: move what the old folder holds into the new one. */
++                if (!current.empty() && std::filesystem::is_directory(current, ec)
++                    && std::filesystem::is_empty(wanted, ec))
++                {
++                    std::vector<std::filesystem::path> entries;
++                    for (std::filesystem::directory_iterator it(current, ec), end;
++                         !ec && it != end; it.increment(ec))
++                    {
++                        entries.push_back(it->path());
++                    }
++                    for (const std::filesystem::path &entry : entries)
++                    {
++                        std::error_code move_ec;
++                        std::filesystem::rename(entry, wanted / entry.filename(), move_ec);
++                        if (move_ec)
++                        {
++                            info_log("Could not move %s: %s", entry.string().c_str(),
++                                     move_ec.message().c_str());
++                        }
++                    }
++                }
++
++                std::strncpy(mikupan_configuration.data_folder, wanted.string().c_str(),
++                             sizeof(mikupan_configuration.data_folder) - 1);
++                mikupan_configuration.data_folder
++                    [sizeof(mikupan_configuration.data_folder) - 1] = '\0';
++            }
++            else
++            {
++                info_log("No access to %s, keeping the data folder in the app folder",
++                         wanted.string().c_str());
++            }
++        }
++    }
++#endif
++
+     MikuPan_ConfigurationValidate();
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,140 @@
+From 2d39acb4a7328c75e406cabd70ebfb7cc2629d97 Mon Sep 17 00:00:00 2001
+From: android <a@b.c>
+Date: Wed, 23 Dec 2026 11:02:18 +0000
+Subject: [PATCH 11/12] Android: find the Japanese disc in
+ /storage/emulated/0/MikuPan/Undub
+
+---
+ src/mikupan/io/mikupan_undub.cpp | 95 ++++++++++++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/src/mikupan/io/mikupan_undub.cpp b/src/mikupan/io/mikupan_undub.cpp
+index 90c13fd..128df28 100644
+--- a/src/mikupan/io/mikupan_undub.cpp
++++ b/src/mikupan/io/mikupan_undub.cpp
+@@ -18,6 +18,10 @@
+ #include <array>
+ #include <atomic>
+ #include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <system_error>
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>
+@@ -556,6 +560,80 @@ void SDLCALL DiscBrowsed(void* userdata, const char* const* filelist,
+     }
+ }
+ 
++#ifdef __ANDROID__
++std::string PercentDecode(const std::string& text)
++{
++    std::string out;
++    for (size_t i = 0; i < text.size(); ++i)
++    {
++        if (text[i] == '%' && i + 2 < text.size()
++            && std::isxdigit(static_cast<unsigned char>(text[i + 1]))
++            && std::isxdigit(static_cast<unsigned char>(text[i + 2])))
++        {
++            out += static_cast<char>(std::strtol(text.substr(i + 1, 2).c_str(), nullptr, 16));
++            i += 2;
++        }
++        else
++        {
++            out += text[i];
++        }
++    }
++    return out;
++}
++
++/// The Japanese disc: the path as saved or picked (also repaired when the file
++/// picker lost its folder, like "primary%3AMikuPan%2FZero.iso"), else any .iso
++/// in /storage/emulated/0/MikuPan/Undub. Returns the path that opens, or the
++/// path it was given when none does.
++std::string ResolveAndroidDisc(const std::string& saved)
++{
++    std::vector<std::string> candidates;
++    if (!saved.empty())
++    {
++        candidates.push_back(saved);
++        std::string decoded = PercentDecode(saved);
++        if (decoded.rfind("primary:", 0) == 0)
++        {
++            decoded = "/storage/emulated/0/" + decoded.substr(8);
++        }
++        else if (decoded.rfind("/", 0) != 0 && decoded.rfind("content://", 0) != 0)
++        {
++            decoded = "/storage/emulated/0/MikuPan/Undub/" + decoded;
++        }
++        candidates.push_back(decoded);
++    }
++
++    std::error_code ec;
++    std::vector<std::string> found;
++    for (std::filesystem::directory_iterator it("/storage/emulated/0/MikuPan/Undub", ec), end;
++         !ec && it != end; it.increment(ec))
++    {
++        std::string lower = it->path().filename().string();
++        std::transform(lower.begin(), lower.end(), lower.begin(),
++                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
++        if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".iso") == 0)
++        {
++            found.push_back(it->path().string());
++        }
++    }
++    std::sort(found.begin(), found.end());
++    candidates.insert(candidates.end(), found.begin(), found.end());
++
++    for (const std::string& candidate : candidates)
++    {
++        JpSource source;
++        std::vector<uint8_t> hd;
++        uint64_t bd_size = 0;
++        std::string problem;
++        if (OpenJpSource(candidate, &source, &hd, &bd_size, &problem))
++        {
++            return candidate;
++        }
++    }
++    return saved;
++}
++#endif
++
+ } // namespace
+ 
+ MIKUPAN_EXTERN_C void MikuPan_Undub_Activate(void)
+@@ -568,6 +646,20 @@ MIKUPAN_EXTERN_C void MikuPan_Undub_Activate(void)
+     g_run.activated = true;
+     g_run.enabled = mikupan_configuration.undub_enabled != 0;
+     g_run.disc = mikupan_configuration.undub_disc_path;
++#ifdef __ANDROID__
++    if (g_run.enabled)
++    {
++        const std::string resolved = ResolveAndroidDisc(g_run.disc);
++        if (resolved != g_run.disc
++            && resolved.size() < sizeof(mikupan_configuration.undub_disc_path))
++        {
++            g_run.disc = resolved;
++            std::snprintf(mikupan_configuration.undub_disc_path,
++                          sizeof(mikupan_configuration.undub_disc_path), "%s",
++                          resolved.c_str());
++        }
++    }
++#endif
+ 
+     if (!g_run.enabled)
+     {
+@@ -687,6 +779,9 @@ MIKUPAN_EXTERN_C void MikuPan_Undub_ServiceBrowser(void)
+         path.swap(g_browser_path);
+     }
+ 
++#ifdef __ANDROID__
++    path = ResolveAndroidDisc(path);
++#endif
+     JpSource source;
+     std::vector<uint8_t> hd;
+     uint64_t bd_size = 0;
+-- 
+2.43.0
+
