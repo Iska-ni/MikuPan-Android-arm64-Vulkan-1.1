@@ -1,0 +1,1628 @@
+diff --git a/src/ingame/camera/camera.cpp b/src/ingame/camera/camera.cpp
+index afa2381..8a3a0ad 100644
+--- a/src/ingame/camera/camera.cpp
++++ b/src/ingame/camera/camera.cpp
+@@ -36,6 +36,7 @@
+ #define PI 3.1415928f
+ 
+ 
++#include "mikupan/host/touchpad_api.h"
+ MIKUPAN_NAMESPACE_BEGIN
+ 
+ static u_short cam_no_save = 0;
+@@ -2854,6 +2855,18 @@ void SetFinderRot()
+             look_pitch += gyro_pitch;
+         }
+ 
++        /* Swipe aiming on the touch screen: in screen heights. */
++        {
++            float tx = 0.0f;
++            float ty = 0.0f;
++            if (MikuPanTouch_ConsumeLook(&tx, &ty))
++            {
++                look_yaw += tx * DEG2RAD(120.0f);
++                look_pitch += (MikuPan_KeyProfileUsesFinderReverseY() ? ty : -ty)
++                              * DEG2RAD(120.0f);
++            }
++        }
++
+         if (look_yaw != 0.0f || look_pitch != 0.0f)
+         {
+             /* Aim more slowly as the finder zooms in (narrower fov). */
+diff --git a/src/main/main.cpp b/src/main/main.cpp
+index 24fbf62..7e64062 100644
+--- a/src/main/main.cpp
++++ b/src/main/main.cpp
+@@ -40,6 +40,7 @@
+ #include <mikupan/mikupan_framelimiter.h>
+ 
+ 
++#include "mikupan/host/touchpad_api.h"
+ MIKUPAN_NAMESPACE_BEGIN
+ 
+ static int mikupan_game_initialized = 0;
+@@ -174,6 +175,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
+     MikuPan_StartFrameUi();
+     MikuPan_LegacyMouseBeginFrame();
+     MikuPan_FinderGyroBeginFrame();
++    MikuPan_TouchUpdateContext();
+ 
+     if (!mikupan_game_initialized)
+     {
+@@ -212,6 +214,7 @@ SDL_AppResult SDL_AppIterate(void *appstate)
+         }
+         else
+         {
++            MikuPanTouch_SetContext(MIKUPAN_TOUCH_CONTEXT_MENU, 0);
+             /// Empty the packets for 2D stuff otherwise it crashes
+             DrawAll2DMes_P2();
+         }
+diff --git a/src/mikupan/gameplay/mikupan_first_person.cpp b/src/mikupan/gameplay/mikupan_first_person.cpp
+index a13910b..333cf93 100644
+--- a/src/mikupan/gameplay/mikupan_first_person.cpp
++++ b/src/mikupan/gameplay/mikupan_first_person.cpp
+@@ -10,6 +10,7 @@
+ #include "mikupan/io/mikupan_controller.h"
+ #include "mikupan/gameplay/mikupan_first_person.h"
+ #include "os/key_cnf.h"
++#include "mikupan/host/touchpad_api.h"
+ #include "sce/libvu0.h"
+ 
+ #include <math.h>
+@@ -257,6 +258,22 @@ static void MikuPan_FirstPersonUpdateLook(void)
+             MikuPan_FirstPersonClampPitch();
+         }
+     }
++
++    {
++        float tx = 0.0f;
++        float ty = 0.0f;
++        if (MikuPanTouch_ConsumeLook(&tx, &ty))
++        {
++            const float scale = DEG2RAD(120.0f)
++                * MikuPan_FirstPersonClampFloat(camera.fov / DEG2RAD(51.0f),
++                                                0.25f, 1.0f);
++            mb->rot[1] += tx * scale;
++            RotLimitChk(&mb->rot[1]);
++            plyr_wrk.frot_x +=
++                (MikuPan_KeyProfileUsesFinderReverseY() ? ty : -ty) * scale;
++            MikuPan_FirstPersonClampPitch();
++        }
++    }
+ }
+ 
+ static void MikuPan_FirstPersonBuildCamera(void)
+diff --git a/src/mikupan/host/touchpad.cpp b/src/mikupan/host/touchpad.cpp
+index 582b3e0..0033c23 100644
+--- a/src/mikupan/host/touchpad.cpp
++++ b/src/mikupan/host/touchpad.cpp
+@@ -11,9 +11,10 @@
+ #include <string>
+ #include <vector>
+ 
+-#ifndef __ANDROID__
++#if !defined(__ANDROID__) && !defined(MIKUPAN_TOUCH_TEST)
+ 
+-static MikuPanTouchSettings g_stub_settings = {0, 0.6f, 1.0f, 1, 0};
++static MikuPanTouchSettings g_stub_settings = {0,    0.6f, 1.0f, 1, 0, 0.15f,
++                                               1.0f, 1.0f, 0,    1, 0};
+ 
+ extern "C"
+ {
+@@ -21,103 +22,196 @@ MikuPanTouchSettings* MikuPanTouch_Settings(void) { return &g_stub_settings; }
+ void MikuPanTouch_SettingsChanged(void) {}
+ void MikuPanTouch_SettingsReset(void) {}
+ int MikuPanTouch_Active(void) { return 0; }
+-void MikuPanTouch_SetViewport(float, float) {}
++void MikuPanTouch_SetViewport(float, float, float, float, float, float) {}
+ int MikuPanTouch_Count(void) { return 0; }
+ void MikuPanTouch_Get(int, MikuPanTouchControl*) {}
+ int MikuPanTouch_HandleEvent(const void*) { return 0; }
++void MikuPanTouch_SetContext(int, int) {}
++int MikuPanTouch_ConsumeActions(void) { return 0; }
++int MikuPanTouch_ConsumeLook(float*, float*) { return 0; }
++int MikuPanTouch_FingerDown(void) { return 0; }
+ }
+ 
+ #else
+ 
+ namespace
+ {
++/// Stable control identities, so a held finger survives a layout change.
++enum Id
++{
++    kNone = -1,
++    kMoveStick,
++    kLookStick, ///< right stick of the gamepad layout
++    kCross,
++    kCircle,
++    kSquare,
++    kTriangle,
++    kL2,
++    kL1,
++    kR2,
++    kR1,
++    kSelect,
++    kStart,
++    kInteract,
++    kAim,
++    kRun,
++    kShutter,
++    kAbility,
++    kFilm,
++    kPad,  ///< switch between gameplay buttons and the full gamepad
++    kHide, ///< show / hide
++    kSwipe, ///< finger role only: swipe aiming
++    kIdle,  ///< finger role only: claimed, does nothing
++};
++
+ struct Control
+ {
+-    MikuPanTouchControl view;
++    MikuPanTouchControl view{};
++    int id = kNone;
+     int button = -1;        ///< SDL_GamepadButton, or -1
+     int trigger_axis = -1;  ///< SDL_GamepadAxis of a trigger, or -1
+     float radius = 0.0f;    ///< hit radius (round controls)
+     bool round = true;
+-    int fingers = 0;
++    bool floating = false;  ///< stick that appears under the thumb
+     bool hidden = false;
+ };
+ 
+-MikuPanTouchSettings g_settings = {0, 0.6f, 1.0f, 1, 0};
++struct Finger
++{
++    int role = kNone;
++    float x = 0.0f;
++    float y = 0.0f;
++};
++
++const MikuPanTouchSettings kDefaults = {0,    0.6f, 1.0f, 1, 0, 0.15f,
++                                        1.0f, 1.0f, 0,    1, 0};
++/// A direction must pass about 47% of an axis before the game reacts to it, on
++/// diagonals too, so output starts here once the dead zone is passed.
++constexpr float kStickFloor = 0.70f;
++/// Frames to wait for the camera to come up before forgetting a tapped Aim.
++constexpr int kAimTimeoutFrames = 90;
++
++MikuPanTouchSettings g_settings = kDefaults;
+ bool g_settings_loaded = false;
+ std::vector<Control> g_controls;
+-std::map<SDL_FingerID, int> g_fingers; ///< finger -> control index
+-std::map<SDL_FingerID, std::pair<float, float>> g_finger_pos;
++std::map<SDL_FingerID, Finger> g_fingers; ///< every finger we have claimed
+ SDL_Joystick* g_joystick = nullptr;
+ bool g_joystick_failed = false;
++SDL_Haptic* g_haptic = nullptr;
++bool g_haptic_failed = false;
+ bool g_hidden = false;
+ bool g_physical_pad = false;
+ bool g_swallow_mouse = false;
++bool g_touch_mouse = true;
++bool g_force_pad = false;
+ float g_width = 0.0f;
+ float g_height = 0.0f;
++float g_inset[4] = {0.0f, 0.0f, 0.0f, 0.0f}; ///< left, top, right, bottom
++int g_context = MIKUPAN_TOUCH_CONTEXT_MENU;
++int g_gameplay_context = MIKUPAN_TOUCH_CONTEXT_FIELD; ///< last one not a menu
++int g_interact = MIKUPAN_TOUCH_INTERACT_EXAMINE;
+ int g_frame = 0;
+-int g_stick_axis[2][2] = {{0, 0}, {0, 0}};
++int g_pulses = 0; ///< actions pressed since the last consume
++bool g_run_latch = false;
++bool g_aim_latch = false;
++int g_aim_wait = 0;
++float g_look_x = 0.0f;
++float g_look_y = 0.0f;
+ 
+-enum
++bool GamepadLayout()
+ {
+-    kLeftStick = 0,
+-    kRightStick = 1,
+-};
++    return g_context == MIKUPAN_TOUCH_CONTEXT_MENU || g_force_pad;
++}
+ 
+-void AddFace(float x, float y, float diameter, int symbol, int button)
++Control* Find(int id)
+ {
+-    Control c;
+-    c.view.kind = MIKUPAN_TOUCH_FACE;
+-    c.view.symbol = symbol;
+-    c.view.x = x;
+-    c.view.y = y;
+-    c.view.w = c.view.h = diameter;
+-    c.button = button;
+-    c.radius = diameter * 0.62f;
+-    g_controls.push_back(c);
++    for (Control& c : g_controls)
++    {
++        if (c.id == id && !c.hidden)
++        {
++            return &c;
++        }
++    }
++    return nullptr;
++}
++
++int FingersOn(int role)
++{
++    int n = 0;
++    for (const auto& [id, f] : g_fingers)
++    {
++        n += f.role == role ? 1 : 0;
++    }
++    return n;
+ }
+ 
+-void AddKey(float x, float y, float w, float h, const char* label, int button,
+-            int trigger_axis)
++void Add(int id, int kind, float x, float y, float w, float h, const char* label)
+ {
+     Control c;
+-    c.view.kind = MIKUPAN_TOUCH_KEY;
++    c.id = id;
++    c.view.kind = kind;
+     c.view.x = x;
+     c.view.y = y;
+     c.view.w = w;
+     c.view.h = h;
+     std::snprintf(c.view.label, sizeof(c.view.label), "%s", label);
+-    c.button = button;
+-    c.trigger_axis = trigger_axis;
+-    c.round = false;
++    c.round = kind != MIKUPAN_TOUCH_KEY;
++    c.radius = kind == MIKUPAN_TOUCH_STICK ? w * 1.35f : w * 0.55f;
+     g_controls.push_back(c);
+ }
+ 
+-void AddStick(float x, float y, float radius)
++void AddFace(int id, float x, float y, float diameter, int symbol, int button)
+ {
+-    Control c;
+-    c.view.kind = MIKUPAN_TOUCH_STICK;
+-    c.view.x = x;
+-    c.view.y = y;
+-    c.view.w = c.view.h = radius;
+-    c.radius = radius * 1.35f;
+-    g_controls.push_back(c);
++    Add(id, MIKUPAN_TOUCH_FACE, x, y, diameter, diameter, "");
++    g_controls.back().view.symbol = symbol;
++    g_controls.back().button = button;
++}
++
++void AddKey(int id, float x, float y, float w, float h, const char* label,
++            int button, int trigger_axis)
++{
++    Add(id, MIKUPAN_TOUCH_KEY, x, y, w, h, label);
++    g_controls.back().button = button;
++    g_controls.back().trigger_axis = trigger_axis;
++}
++
++void AddAction(int id, float x, float y, float diameter, const char* label)
++{
++    Add(id, MIKUPAN_TOUCH_ACTION, x, y, diameter, diameter, label);
+ }
+ 
+ std::string SettingsPath()
+ {
++#ifdef MIKUPAN_TOUCH_TEST
++    return "touch_controls_test.cfg";
++#else
+     const char* dir = SDL_GetAndroidInternalStoragePath();
+     return std::string(dir ? dir : "") + "/touch_controls.cfg";
++#endif
++}
++
++float Clamp(float v, float lo, float hi)
++{
++    return std::fmin(hi, std::fmax(lo, v)); // NaN lands on a limit
+ }
+ 
+ void ClampSettings()
+ {
+     if (g_settings.mode < 0 || g_settings.mode > 2) g_settings.mode = 0;
+-    g_settings.opacity = std::fmin(1.0f, std::fmax(0.2f, g_settings.opacity));
+-    g_settings.size = std::fmin(1.4f, std::fmax(0.7f, g_settings.size));
++    g_settings.opacity = Clamp(g_settings.opacity, 0.2f, 1.0f);
++    g_settings.size = Clamp(g_settings.size, 0.7f, 1.4f);
++    g_settings.dead_zone = Clamp(g_settings.dead_zone, 0.0f, 0.4f);
++    g_settings.stick_sens = Clamp(g_settings.stick_sens, 0.5f, 2.0f);
++    g_settings.look_sens = Clamp(g_settings.look_sens, 0.25f, 3.0f);
+     g_settings.right_stick = g_settings.right_stick ? 1 : 0;
+     g_settings.mirror = g_settings.mirror ? 1 : 0;
++    g_settings.run_toggle = g_settings.run_toggle ? 1 : 0;
++    g_settings.aim_toggle = g_settings.aim_toggle ? 1 : 0;
++    g_settings.haptics = g_settings.haptics ? 1 : 0;
+ }
+ 
++/// name=value pairs separated by white space; the file written by the earlier
++/// version of these controls reads the same way.
+ void LoadSettings()
+ {
+     g_settings_loaded = true;
+@@ -126,18 +220,25 @@ void LoadSettings()
+     {
+         return;
+     }
+-    int mode = g_settings.mode, right = g_settings.right_stick, mirror = g_settings.mirror;
+-    float opacity = g_settings.opacity, size = g_settings.size;
+-    if (std::fscanf(f, "mode=%d opacity=%f size=%f right_stick=%d mirror=%d", &mode,
+-                    &opacity, &size, &right, &mirror) == 5)
++    char name[32];
++    float v = 0.0f;
++    while (std::fscanf(f, " %31[^= \n]=%f", name, &v) == 2)
+     {
+-        g_settings.mode = mode;
+-        g_settings.opacity = opacity;
+-        g_settings.size = size;
+-        g_settings.right_stick = right;
+-        g_settings.mirror = mirror;
+-        ClampSettings();
++        const std::string key = name;
++        const int i = std::isfinite(v) ? static_cast<int>(Clamp(v, -10.0f, 10.0f)) : 0;
++        if (key == "mode") g_settings.mode = i;
++        else if (key == "opacity") g_settings.opacity = v;
++        else if (key == "size") g_settings.size = v;
++        else if (key == "right_stick") g_settings.right_stick = i;
++        else if (key == "mirror") g_settings.mirror = i;
++        else if (key == "dead_zone") g_settings.dead_zone = v;
++        else if (key == "stick_sens") g_settings.stick_sens = v;
++        else if (key == "look_sens") g_settings.look_sens = v;
++        else if (key == "run_toggle") g_settings.run_toggle = i;
++        else if (key == "aim_toggle") g_settings.aim_toggle = i;
++        else if (key == "haptics") g_settings.haptics = i;
+     }
++    ClampSettings();
+     std::fclose(f);
+ }
+ 
+@@ -148,84 +249,18 @@ void SaveSettings()
+     {
+         return;
+     }
+-    std::fprintf(f, "mode=%d opacity=%.2f size=%.2f right_stick=%d mirror=%d\n",
++    std::fprintf(f,
++                 "mode=%d opacity=%.2f size=%.2f right_stick=%d mirror=%d "
++                 "dead_zone=%.2f stick_sens=%.2f look_sens=%.2f run_toggle=%d "
++                 "aim_toggle=%d haptics=%d\n",
+                  g_settings.mode, g_settings.opacity, g_settings.size,
+-                 g_settings.right_stick, g_settings.mirror);
++                 g_settings.right_stick, g_settings.mirror, g_settings.dead_zone,
++                 g_settings.stick_sens, g_settings.look_sens,
++                 g_settings.run_toggle, g_settings.aim_toggle,
++                 g_settings.haptics);
+     std::fclose(f);
+ }
+ 
+-void BuildLayout()
+-{
+-    g_controls.clear();
+-    g_fingers.clear();
+-    g_finger_pos.clear();
+-    const float u = std::fmin(g_width, g_height);
+-    const float k = g_settings.size;
+-
+-    // 0: left stick, 1: right stick (the index is the stick number)
+-    AddStick(u * 0.36f, g_height - u * 0.34f, u * 0.19f * k);
+-    AddStick(g_width * 0.5f + u * 0.02f, g_height - u * 0.20f, u * 0.13f * k);
+-    g_controls[1].hidden = !g_settings.right_stick;
+-
+-    const float fx = g_width - u * 0.38f;
+-    const float fy = g_height - u * 0.38f;
+-    const float d = u * 0.165f * k;
+-    const float b = u * 0.17f * k;
+-    AddFace(fx, fy + d, b, 0, SDL_GAMEPAD_BUTTON_SOUTH);
+-    AddFace(fx + d, fy, b, 1, SDL_GAMEPAD_BUTTON_EAST);
+-    AddFace(fx - d, fy, b, 2, SDL_GAMEPAD_BUTTON_WEST);
+-    AddFace(fx, fy - d, b, 3, SDL_GAMEPAD_BUTTON_NORTH);
+-
+-    const float kw = u * 0.30f * k;
+-    const float kh = u * 0.13f * k;
+-    AddKey(u * 0.26f, u * 0.09f, kw, kh, "L2", -1, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+-    AddKey(u * 0.26f, u * 0.25f * (0.6f + 0.4f * k), kw, kh, "L1",
+-           SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1);
+-    AddKey(g_width - u * 0.26f, u * 0.09f, kw, kh, "R2", -1,
+-           SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+-    AddKey(g_width - u * 0.26f, u * 0.25f * (0.6f + 0.4f * k), kw, kh, "R1",
+-           SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, -1);
+-
+-    const float sw = u * 0.24f * k;
+-    const float sh = u * 0.10f * k;
+-    AddKey(g_width * 0.5f - u * 0.15f, u * 0.07f, sw, sh, "SELECT",
+-           SDL_GAMEPAD_BUTTON_BACK, -1);
+-    AddKey(g_width * 0.5f + u * 0.15f, u * 0.07f, sw, sh, "START",
+-           SDL_GAMEPAD_BUTTON_START, -1);
+-
+-    Control t;
+-    t.view.kind = MIKUPAN_TOUCH_TOGGLE;
+-    t.view.x = g_width * 0.5f;
+-    t.view.y = u * 0.20f;
+-    t.view.w = t.view.h = u * 0.08f;
+-    t.radius = u * 0.06f;
+-    g_controls.push_back(t);
+-
+-    if (g_settings.mirror)
+-    {
+-        for (Control& c : g_controls)
+-        {
+-            c.view.x = g_width - c.view.x;
+-        }
+-    }
+-}
+-
+-bool Hit(const Control& c, float px, float py)
+-{
+-    if (c.hidden)
+-    {
+-        return false;
+-    }
+-    if (c.round)
+-    {
+-        const float dx = px - c.view.x;
+-        const float dy = py - c.view.y;
+-        return dx * dx + dy * dy <= c.radius * c.radius;
+-    }
+-    return std::fabs(px - c.view.x) <= c.view.w * 0.5f
+-           && std::fabs(py - c.view.y) <= c.view.h * 0.5f;
+-}
+-
+ void EnsureJoystick()
+ {
+     if (g_joystick || g_joystick_failed)
+@@ -260,21 +295,58 @@ void EnsureJoystick()
+     MikuPanCrashLog::Log("touch controls: virtual gamepad ready");
+ }
+ 
+-void SetStickAxes(int stick, float nx, float ny)
++void Vibrate()
++{
++    if (!g_settings.haptics || g_haptic_failed)
++    {
++        return;
++    }
++    if (!g_haptic)
++    {
++        int count = 0;
++        SDL_HapticID* ids = nullptr;
++        if (SDL_InitSubSystem(SDL_INIT_HAPTIC))
++        {
++            ids = SDL_GetHaptics(&count);
++        }
++        for (int i = 0; ids && i < count && !g_haptic; ++i)
++        {
++            SDL_Haptic* h = SDL_OpenHaptic(ids[i]);
++            if (h && SDL_InitHapticRumble(h))
++            {
++                g_haptic = h;
++            }
++            else if (h)
++            {
++                SDL_CloseHaptic(h);
++            }
++        }
++        SDL_free(ids);
++        if (!g_haptic)
++        {
++            g_haptic_failed = true;
++            MikuPanCrashLog::Log("touch controls: no vibrator: %s", SDL_GetError());
++            return;
++        }
++    }
++    SDL_PlayHapticRumble(g_haptic, 0.4f, 20);
++}
++
++void SetStickAxes(int id, float nx, float ny)
+ {
+     if (!g_joystick)
+     {
+         return;
+     }
+-    const int ax = stick == kLeftStick ? SDL_GAMEPAD_AXIS_LEFTX : SDL_GAMEPAD_AXIS_RIGHTX;
+-    const int ay = stick == kLeftStick ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHTY;
++    const int ax = id == kMoveStick ? SDL_GAMEPAD_AXIS_LEFTX : SDL_GAMEPAD_AXIS_RIGHTX;
++    const int ay = id == kMoveStick ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHTY;
+     SDL_SetJoystickVirtualAxis(g_joystick, ax, static_cast<Sint16>(nx * 32767.0f));
+     SDL_SetJoystickVirtualAxis(g_joystick, ay, static_cast<Sint16>(ny * 32767.0f));
+ }
+ 
+-void SetKey(Control& c, bool down)
++/// Pushes a gamepad button or trigger of the virtual pad.
++void SetKey(const Control& c, bool down)
+ {
+-    c.view.down = down ? 1 : 0;
+     if (!g_joystick)
+     {
+         return;
+@@ -289,47 +361,409 @@ void SetKey(Control& c, bool down)
+     }
+ }
+ 
+-void MoveStick(int index, float px, float py)
++void MoveStick(Control& c, float px, float py)
+ {
+-    Control& c = g_controls[index];
+     float dx = px - c.view.x;
+     float dy = py - c.view.y;
+     const float r = c.view.w;
+-    const float len = std::sqrt(dx * dx + dy * dy);
++    float len = std::sqrt(dx * dx + dy * dy);
+     if (len > r)
+     {
++        // A floating stick follows the thumb, so reversing answers at once.
++        if (c.floating)
++        {
++            c.view.x += dx / len * (len - r);
++            c.view.y += dy / len * (len - r);
++        }
+         dx = dx / len * r;
+         dy = dy / len * r;
++        len = r;
+     }
+     c.view.knob_x = dx;
+     c.view.knob_y = dy;
+     c.view.down = 1;
+-    SetStickAxes(index, dx / r, dy / r);
++
++    float nx = 0.0f;
++    float ny = 0.0f;
++    const float m = r > 0.0f ? len / r : 0.0f;
++    const float dz = g_settings.dead_zone;
++    if (m > dz && m > 0.0f)
++    {
++        const float t =
++            std::fmin(1.0f, (m - dz) / (1.0f - dz) * g_settings.stick_sens);
++        const float out = kStickFloor + (1.0f - kStickFloor) * t;
++        nx = dx / len * out;
++        ny = dy / len * out;
++    }
++    SetStickAxes(c.id, nx, ny);
++}
++
++void RestStick(Control& c)
++{
++    c.view.knob_x = c.view.knob_y = 0.0f;
++    c.view.down = 0;
++    if (c.floating)
++    {
++        const float u = std::fmin(g_width, g_height);
++        const float x = g_inset[0] + u * 0.36f;
++        c.view.x = g_settings.mirror ? g_inset[0] + (g_width - g_inset[2]) - x : x;
++        c.view.y = g_height - g_inset[3] - u * 0.34f;
++    }
++    SetStickAxes(c.id, 0.0f, 0.0f);
+ }
+ 
+-void ReleaseControl(int index)
++/// The last finger on a control has gone.
++void Release(int role)
+ {
+-    Control& c = g_controls[index];
+-    if (c.view.kind == MIKUPAN_TOUCH_STICK)
++    Control* c = Find(role);
++    if (!c || FingersOn(role) > 0)
++    {
++        return;
++    }
++    if (c->view.kind == MIKUPAN_TOUCH_STICK)
+     {
+-        c.view.knob_x = c.view.knob_y = 0.0f;
+-        c.view.down = 0;
+-        SetStickAxes(index, 0.0f, 0.0f);
++        RestStick(*c);
+     }
+-    else if (c.view.kind != MIKUPAN_TOUCH_TOGGLE)
++    else
+     {
+-        SetKey(c, false);
++        SetKey(*c, false);
+     }
+ }
+ 
+ void ReleaseAll()
+ {
++    g_fingers.clear();
++    for (Control& c : g_controls)
++    {
++        if (c.view.kind == MIKUPAN_TOUCH_STICK)
++        {
++            RestStick(c);
++        }
++        else
++        {
++            SetKey(c, false);
++        }
++    }
++    g_pulses = 0;
++    g_run_latch = false;
++    g_aim_latch = false;
++    g_look_x = g_look_y = 0.0f;
++}
++
++/// Lays the controls out at size k.
++void Place(float k)
++{
++    g_controls.clear();
++    const float left = g_inset[0];
++    const float top = g_inset[1];
++    const float right = g_width - g_inset[2];
++    const float bottom = g_height - g_inset[3];
++    const float u = std::fmin(g_width, g_height);
++
++    if (GamepadLayout())
++    {
++        const float fx = right - u * 0.38f;
++        const float fy = bottom - u * 0.38f;
++        const float d = u * 0.165f * k;
++        const float b = u * 0.17f * k;
++        AddFace(kCross, fx, fy + d, b, 0, SDL_GAMEPAD_BUTTON_SOUTH);
++        AddFace(kCircle, fx + d, fy, b, 1, SDL_GAMEPAD_BUTTON_EAST);
++        AddFace(kSquare, fx - d, fy, b, 2, SDL_GAMEPAD_BUTTON_WEST);
++        AddFace(kTriangle, fx, fy - d, b, 3, SDL_GAMEPAD_BUTTON_NORTH);
++
++        Add(kMoveStick, MIKUPAN_TOUCH_STICK, left + u * 0.36f, bottom - u * 0.34f,
++            u * 0.19f * k, u * 0.19f * k, "");
++        const float rs = u * 0.13f * k;
++        const float rx = std::fmin((left + right) * 0.5f + u * 0.02f,
++                                   fx - d - b * 0.5f - rs - u * 0.02f);
++        Add(kLookStick, MIKUPAN_TOUCH_STICK, rx, bottom - u * 0.20f, rs, rs, "");
++        g_controls.back().hidden = !g_settings.right_stick;
++
++        const float kw = u * 0.30f * k;
++        const float kh = u * 0.13f * k;
++        const float y2 = top + u * 0.09f;
++        const float y1 = top + u * 0.25f * (0.6f + 0.4f * k);
++        const float sx = std::fmax(u * 0.26f, kw * 0.5f + u * 0.01f);
++        AddKey(kL2, left + sx, y2, kw, kh, "L2", -1,
++               SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
++        AddKey(kL1, left + sx, y1, kw, kh, "L1",
++               SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1);
++        AddKey(kR2, right - sx, y2, kw, kh, "R2", -1,
++               SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
++        AddKey(kR1, right - sx, y1, kw, kh, "R1",
++               SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, -1);
++    }
++    else
++    {
++        Add(kMoveStick, MIKUPAN_TOUCH_STICK, left + u * 0.36f, bottom - u * 0.34f,
++            u * 0.19f * k, u * 0.19f * k, "");
++        g_controls.back().floating = true;
++
++        // Offsets from the bottom right corner, growing with the button size.
++        const float m = u * 0.03f;
++        const auto at = [&](float ox) { return right - m - u * ox * k; };
++        const auto up = [&](float oy) { return bottom - m - u * oy * k; };
++        AddAction(kAim, at(0.17f), up(0.46f), u * 0.19f * k, "AIM");
++        if (g_context == MIKUPAN_TOUCH_CONTEXT_FINDER)
++        {
++            AddAction(kShutter, at(0.17f), up(0.17f), u * 0.26f * k, "SHUTTER");
++            AddAction(kAbility, at(0.47f), up(0.15f), u * 0.17f * k, "ABILITY");
++            AddAction(kFilm, at(0.45f), up(0.42f), u * 0.16f * k, "FILM");
++        }
++        else
++        {
++            static const char* const names[] = {"EXAMINE", "PICK UP", "NEXT"};
++            AddAction(kInteract, at(0.17f), up(0.17f), u * 0.22f * k,
++                      names[g_interact]);
++            AddAction(kRun, at(0.47f), up(0.15f), u * 0.17f * k, "RUN");
++        }
++    }
++
++    const float mid = (left + right) * 0.5f;
++    const float sw = u * 0.24f * k;
++    const float sh = u * 0.10f * k;
++    AddKey(kSelect, mid - u * 0.18f, top + u * 0.07f, sw, sh, "SELECT",
++           SDL_GAMEPAD_BUTTON_BACK, -1);
++    AddKey(kStart, mid + u * 0.18f, top + u * 0.07f, sw, sh, "START",
++           SDL_GAMEPAD_BUTTON_START, -1);
++    if (g_context != MIKUPAN_TOUCH_CONTEXT_MENU)
++    {
++        AddKey(kPad, mid + u * 0.17f, top + u * 0.22f, u * 0.16f * k,
++               u * 0.09f * k, g_force_pad ? "BACK" : "PAD", -1, -1);
++    }
++    Add(kHide, MIKUPAN_TOUCH_TOGGLE, mid, top + u * 0.22f, u * 0.08f, u * 0.08f, "");
++    g_controls.back().radius = u * 0.06f;
++
++    if (g_settings.mirror)
++    {
++        for (Control& c : g_controls)
++        {
++            // The top middle row keeps its reading order.
++            if (c.id != kSelect && c.id != kStart && c.id != kPad && c.id != kHide)
++            {
++                c.view.x = left + right - c.view.x;
++            }
++        }
++    }
++}
++
++/// Whether a control leaves the screen or touches another one.
++bool Crowded()
++{
++    const auto half = [](const Control& c, float* w, float* h) {
++        const bool stick = c.view.kind == MIKUPAN_TOUCH_STICK;
++        *w = stick ? c.view.w : c.view.w * 0.5f;
++        *h = stick ? c.view.h : c.view.h * 0.5f;
++    };
+     for (size_t i = 0; i < g_controls.size(); ++i)
+     {
+-        ReleaseControl(static_cast<int>(i));
++        const Control& a = g_controls[i];
++        if (a.hidden || a.floating) // the floating stick goes where the thumb is
++        {
++            continue;
++        }
++        float aw = 0.0f, ah = 0.0f;
++        half(a, &aw, &ah);
++        if (a.view.x - aw < 0.0f || a.view.x + aw > g_width
++            || a.view.y - ah < 0.0f || a.view.y + ah > g_height)
++        {
++            return true;
++        }
++        for (size_t j = i + 1; j < g_controls.size(); ++j)
++        {
++            const Control& b = g_controls[j];
++            if (b.hidden || b.floating)
++            {
++                continue;
++            }
++            float bw = 0.0f, bh = 0.0f;
++            half(b, &bw, &bh);
++            const float dx = std::fabs(a.view.x - b.view.x);
++            const float dy = std::fabs(a.view.y - b.view.y);
++            const bool hit = a.round && b.round
++                                 ? std::sqrt(dx * dx + dy * dy) < aw + bw
++                                 : dx < aw + bw && dy < ah + bh;
++            if (hit)
++            {
++                return true;
++            }
++        }
+     }
+-    g_fingers.clear();
+-    g_finger_pos.clear();
++    return false;
++}
++
++/// The chosen size, or the largest below it that fits this screen.
++void BuildLayout()
++{
++    float k = g_settings.size;
++    Place(k);
++    while (k > 0.45f && Crowded())
++    {
++        k -= 0.05f;
++        Place(k);
++    }
++}
++
++/// Rebuilds after the context or a setting changed, keeping held fingers on the
++/// controls that still exist.
++void Relayout()
++{
++    std::vector<Control> old = g_controls;
++    BuildLayout();
++    for (auto& [id, f] : g_fingers)
++    {
++        if (f.role == kSwipe || f.role == kIdle)
++        {
++            continue;
++        }
++        Control* now = Find(f.role);
++        const Control* before = nullptr;
++        for (const Control& c : old)
++        {
++            if (c.id == f.role)
++            {
++                before = &c;
++            }
++        }
++        if (now && before && now->floating == before->floating)
++        {
++            if (now->floating)
++            {
++                now->view = before->view;
++            }
++            else if (now->view.kind == MIKUPAN_TOUCH_STICK)
++            {
++                MoveStick(*now, f.x, f.y);
++            }
++            continue;
++        }
++        if (before && before->view.kind == MIKUPAN_TOUCH_STICK)
++        {
++            SetStickAxes(before->id, 0.0f, 0.0f);
++        }
++        else if (before)
++        {
++            SetKey(*before, false);
++        }
++        f.role = kIdle;
++    }
++}
++
++bool Hit(const Control& c, float px, float py)
++{
++    if (c.hidden || c.floating) // the floating stick has a zone, not a spot
++    {
++        return false;
++    }
++    if (c.round)
++    {
++        const float dx = px - c.view.x;
++        const float dy = py - c.view.y;
++        return dx * dx + dy * dy <= c.radius * c.radius;
++    }
++    return std::fabs(px - c.view.x) <= c.view.w * 0.5f
++           && std::fabs(py - c.view.y) <= c.view.h * 0.5f;
++}
++
++int ActionBit(int id)
++{
++    switch (id)
++    {
++    case kInteract: return MIKUPAN_TOUCH_DO_INTERACT;
++    case kShutter: return MIKUPAN_TOUCH_DO_SHUTTER;
++    case kAbility: return MIKUPAN_TOUCH_DO_ABILITY;
++    case kFilm: return MIKUPAN_TOUCH_DO_FILM;
++    default: return 0;
++    }
++}
++
++/// Returns false when the touch is nothing to do with the controls.
++bool FingerDown(SDL_FingerID finger, float px, float py)
++{
++    Finger f;
++    f.x = px;
++    f.y = py;
++
++    Control* hit = nullptr;
++    for (int i = static_cast<int>(g_controls.size()) - 1; i >= 0 && !hit; --i)
++    {
++        Control& c = g_controls[i];
++        if ((!g_hidden || c.id == kHide) && Hit(c, px, py))
++        {
++            hit = &c;
++        }
++    }
++
++    if (hit)
++    {
++        f.role = hit->id;
++        g_fingers[finger] = f;
++        switch (hit->id)
++        {
++        case kHide:
++            g_hidden = !g_hidden;
++            if (g_hidden)
++            {
++                ReleaseAll();
++            }
++            break;
++        case kPad:
++            g_force_pad = !g_force_pad;
++            ReleaseAll();
++            BuildLayout();
++            break;
++        case kAim:
++            g_aim_latch = g_settings.aim_toggle ? !g_aim_latch : false;
++            g_aim_wait = 0;
++            g_pulses |= MIKUPAN_TOUCH_DO_AIM_TAP | MIKUPAN_TOUCH_DO_AIM;
++            if (g_settings.aim_toggle && !g_aim_latch)
++            {
++                g_pulses &= ~MIKUPAN_TOUCH_DO_AIM; // switched off: let go now
++            }
++            break;
++        case kRun:
++            g_run_latch = g_settings.run_toggle ? !g_run_latch : false;
++            break;
++        default:
++            if (hit->view.kind == MIKUPAN_TOUCH_STICK)
++            {
++                MoveStick(*hit, px, py);
++                return true;
++            }
++            g_pulses |= ActionBit(hit->id); // a quick tap still counts
++            SetKey(*hit, true);
++            break;
++        }
++        g_fingers[finger] = f; // still down, even if the press released all
++        Vibrate();
++        return true;
++    }
++
++    if (g_hidden || GamepadLayout())
++    {
++        return false; // menus take the touch
++    }
++
++    const bool left_half = px < g_width * 0.5f;
++    const bool move_side = left_half != (g_settings.mirror != 0);
++    f.role = kIdle;
++    if (move_side)
++    {
++        Control* stick = Find(kMoveStick);
++        if (stick && FingersOn(kMoveStick) == 0)
++        {
++            stick->view.x = px;
++            stick->view.y = py;
++            f.role = kMoveStick;
++            MoveStick(*stick, px, py);
++        }
++    }
++    else if (FingersOn(kSwipe) == 0)
++    {
++        f.role = kSwipe;
++    }
++    g_fingers[finger] = f;
++    return true;
+ }
+ 
+ void RefreshPhysicalPads()
+@@ -361,6 +795,19 @@ void RefreshPhysicalPads()
+     }
+ }
+ 
++/// A finger must not also click: the mouse buttons raise the camera and take
++/// photos. Menus still need that click. Only switched with no finger down, so
++/// SDL never loses a button release.
++void UpdateTouchMouse()
++{
++    const bool want = !MikuPanTouch_Active() || g_hidden || GamepadLayout();
++    if (want != g_touch_mouse && g_fingers.empty())
++    {
++        g_touch_mouse = want;
++        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, want ? "1" : "0");
++    }
++}
++
+ } // namespace
+ 
+ extern "C"
+@@ -388,7 +835,7 @@ void MikuPanTouch_SettingsChanged(void)
+ 
+ void MikuPanTouch_SettingsReset(void)
+ {
+-    g_settings = {0, 0.6f, 1.0f, 1, 0};
++    g_settings = kDefaults;
+     MikuPanTouch_SettingsChanged();
+ }
+ 
+@@ -405,7 +852,8 @@ int MikuPanTouch_Active(void)
+     return (g_settings.mode == 1 || !g_physical_pad) ? 1 : 0;
+ }
+ 
+-void MikuPanTouch_SetViewport(float width, float height)
++void MikuPanTouch_SetViewport(float width, float height, float left, float top,
++                              float right, float bottom)
+ {
+     if (width <= 0.0f || height <= 0.0f)
+     {
+@@ -415,10 +863,19 @@ void MikuPanTouch_SetViewport(float width, float height)
+     {
+         LoadSettings();
+     }
+-    if (std::fabs(width - g_width) > 0.5f || std::fabs(height - g_height) > 0.5f)
++    const float inset[4] = {std::fmax(0.0f, left), std::fmax(0.0f, top),
++                            std::fmax(0.0f, right), std::fmax(0.0f, bottom)};
++    bool changed = std::fabs(width - g_width) > 0.5f
++                   || std::fabs(height - g_height) > 0.5f;
++    for (int i = 0; i < 4; ++i)
++    {
++        changed = changed || std::fabs(inset[i] - g_inset[i]) > 0.5f;
++    }
++    if (changed)
+     {
+         g_width = width;
+         g_height = height;
++        std::memcpy(g_inset, inset, sizeof(g_inset));
+         ReleaseAll();
+         BuildLayout();
+     }
+@@ -430,6 +887,102 @@ void MikuPanTouch_SetViewport(float width, float height)
+     {
+         EnsureJoystick();
+     }
++    UpdateTouchMouse();
++}
++
++void MikuPanTouch_SetContext(int context, int interact)
++{
++    if (context < MIKUPAN_TOUCH_CONTEXT_MENU || context > MIKUPAN_TOUCH_CONTEXT_FINDER)
++    {
++        context = MIKUPAN_TOUCH_CONTEXT_MENU;
++    }
++    if (interact < 0 || interact > MIKUPAN_TOUCH_INTERACT_NEXT)
++    {
++        interact = MIKUPAN_TOUCH_INTERACT_EXAMINE;
++    }
++
++    if (context != MIKUPAN_TOUCH_CONTEXT_MENU)
++    {
++        // Something else put the camera down: do not raise it again.
++        if (context == MIKUPAN_TOUCH_CONTEXT_FIELD)
++        {
++            if (g_gameplay_context == MIKUPAN_TOUCH_CONTEXT_FINDER)
++            {
++                g_aim_latch = false;
++            }
++            else if (g_aim_latch && ++g_aim_wait > kAimTimeoutFrames)
++            {
++                g_aim_latch = false;
++            }
++        }
++        g_gameplay_context = context;
++    }
++
++    const bool context_changed = context != g_context;
++    if (!context_changed && interact == g_interact)
++    {
++        UpdateTouchMouse();
++        return;
++    }
++    g_context = context;
++    g_interact = interact;
++    if (context_changed)
++    {
++        g_look_x = g_look_y = 0.0f;
++        g_pulses &= MIKUPAN_TOUCH_DO_AIM | MIKUPAN_TOUCH_DO_AIM_TAP;
++    }
++    if (g_width > 0.0f)
++    {
++        Relayout();
++    }
++    UpdateTouchMouse();
++}
++
++int MikuPanTouch_ConsumeActions(void)
++{
++    if (!MikuPanTouch_Active() || g_hidden)
++    {
++        g_pulses = 0;
++        return 0;
++    }
++    int bits = g_pulses;
++    g_pulses = 0;
++    for (const auto& [id, f] : g_fingers)
++    {
++        bits |= ActionBit(f.role);
++        if (f.role == kAim && !g_settings.aim_toggle)
++        {
++            bits |= MIKUPAN_TOUCH_DO_AIM;
++        }
++        if (f.role == kRun && !g_settings.run_toggle)
++        {
++            bits |= MIKUPAN_TOUCH_DO_RUN;
++        }
++    }
++    if (g_aim_latch)
++    {
++        bits |= MIKUPAN_TOUCH_DO_AIM;
++    }
++    if (g_run_latch)
++    {
++        bits |= MIKUPAN_TOUCH_DO_RUN;
++    }
++    return bits;
++}
++
++int MikuPanTouch_ConsumeLook(float* dx, float* dy)
++{
++    const float x = g_look_x;
++    const float y = g_look_y;
++    g_look_x = g_look_y = 0.0f;
++    if (dx) *dx = x;
++    if (dy) *dy = y;
++    return x != 0.0f || y != 0.0f;
++}
++
++int MikuPanTouch_FingerDown(void)
++{
++    return MikuPanTouch_Active() && !g_fingers.empty();
+ }
+ 
+ int MikuPanTouch_Count(void)
+@@ -452,30 +1005,20 @@ void MikuPanTouch_Get(int index, MikuPanTouchControl* out)
+     {
+         return;
+     }
+-    if (g_hidden)
+-    {
+-        index = static_cast<int>(g_controls.size()) - 1; // only the toggle
+-    }
+-    if (!g_hidden)
++    std::memset(out, 0, sizeof(*out));
++    int seen = -1;
++    for (const Control& c : g_controls)
+     {
+-        int seen = -1;
+-        int found = -1;
+-        for (size_t i = 0; i < g_controls.size(); ++i)
++        if (c.hidden || (g_hidden && c.id != kHide) || ++seen != index)
+         {
+-            if (!g_controls[i].hidden && ++seen == index)
+-            {
+-                found = static_cast<int>(i);
+-                break;
+-            }
++            continue;
+         }
+-        index = found;
+-    }
+-    if (index < 0 || index >= static_cast<int>(g_controls.size()))
+-    {
+-        std::memset(out, 0, sizeof(*out));
++        *out = c.view;
++        out->down = c.view.down || FingersOn(c.id) > 0
++                    || (c.id == kAim && g_aim_latch)
++                    || (c.id == kRun && g_run_latch);
+         return;
+     }
+-    *out = g_controls[index].view;
+ }
+ 
+ int MikuPanTouch_HandleEvent(const void* raw)
+@@ -512,52 +1055,23 @@ int MikuPanTouch_HandleEvent(const void* raw)
+         break;
+     }
+ 
+-    if (!MikuPanTouch_Active())
+-    {
+-        return 0;
+-    }
+-
+     if (e->type == SDL_EVENT_FINGER_DOWN)
+     {
+-        const float px = e->tfinger.x * g_width;
+-        const float py = e->tfinger.y * g_height;
+-        const bool primary = g_finger_pos.empty() && g_fingers.empty();
+-        g_finger_pos[e->tfinger.fingerID] = {px, py};
+-        for (int i = static_cast<int>(g_controls.size()) - 1; i >= 0; --i)
++        if (!MikuPanTouch_Active())
+         {
+-            Control& c = g_controls[i];
+-            if (g_hidden && c.view.kind != MIKUPAN_TOUCH_TOGGLE)
+-            {
+-                continue;
+-            }
+-            if (!Hit(c, px, py))
+-            {
+-                continue;
+-            }
+-            if (c.view.kind == MIKUPAN_TOUCH_TOGGLE)
+-            {
+-                g_hidden = !g_hidden;
+-                if (g_hidden)
+-                {
+-                    ReleaseAll();
+-                }
+-            }
+-            else if (c.view.kind == MIKUPAN_TOUCH_STICK)
+-            {
+-                MoveStick(i, px, py);
+-            }
+-            else
+-            {
+-                SetKey(c, true);
+-            }
+-            g_fingers[e->tfinger.fingerID] = i;
+-            if (primary)
+-            {
+-                g_swallow_mouse = true;
+-            }
+-            return 1;
++            return 0;
+         }
+-        return 0;
++        const bool primary = g_fingers.empty();
++        if (!FingerDown(e->tfinger.fingerID, e->tfinger.x * g_width,
++                        e->tfinger.y * g_height))
++        {
++            return 0;
++        }
++        if (primary)
++        {
++            g_swallow_mouse = true;
++        }
++        return 1;
+     }
+ 
+     if (e->type == SDL_EVENT_FINGER_MOTION)
+@@ -567,23 +1081,34 @@ int MikuPanTouch_HandleEvent(const void* raw)
+         {
+             return 0;
+         }
+-        if (g_controls[it->second].view.kind == MIKUPAN_TOUCH_STICK)
++        const float px = e->tfinger.x * g_width;
++        const float py = e->tfinger.y * g_height;
++        if (it->second.role == kSwipe && g_context != MIKUPAN_TOUCH_CONTEXT_MENU)
++        {
++            const float scale = g_settings.look_sens / g_height;
++            g_look_x += (px - it->second.x) * scale;
++            g_look_y += (py - it->second.y) * scale;
++        }
++        it->second.x = px;
++        it->second.y = py;
++        Control* c = Find(it->second.role);
++        if (c && c->view.kind == MIKUPAN_TOUCH_STICK)
+         {
+-            MoveStick(it->second, e->tfinger.x * g_width, e->tfinger.y * g_height);
++            MoveStick(*c, px, py);
+         }
+         return 1;
+     }
+ 
+     if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED)
+     {
+-        g_finger_pos.erase(e->tfinger.fingerID);
+         auto it = g_fingers.find(e->tfinger.fingerID);
+         if (it == g_fingers.end())
+         {
+             return 0;
+         }
+-        ReleaseControl(it->second);
++        const int role = it->second.role;
+         g_fingers.erase(it);
++        Release(role);
+         return 1;
+     }
+ 
+diff --git a/src/mikupan/host/touchpad_api.h b/src/mikupan/host/touchpad_api.h
+index 3af9f4d..3801baa 100644
+--- a/src/mikupan/host/touchpad_api.h
++++ b/src/mikupan/host/touchpad_api.h
+@@ -1,7 +1,8 @@
+ #pragma once
+ 
+-/// On-screen gamepad for Android: touches drive a virtual SDL gamepad, and the
+-/// UI layer draws the controls (see MikuPan_TouchOverlayDraw).
++/// On-screen controls for Android. Touches drive a virtual SDL gamepad (sticks
++/// and PlayStation buttons) plus a few game actions, and the UI layer draws the
++/// controls (see MikuPan_TouchOverlayDraw).
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -12,6 +13,35 @@ enum
+     MIKUPAN_TOUCH_FACE = 1,   ///< round button with a PlayStation symbol
+     MIKUPAN_TOUCH_KEY = 2,    ///< rounded rectangle with a text label
+     MIKUPAN_TOUCH_TOGGLE = 3, ///< show / hide the controls
++    MIKUPAN_TOUCH_ACTION = 4, ///< round button with a text label
++};
++
++/// What the game is doing, reported by the engine every frame.
++enum
++{
++    MIKUPAN_TOUCH_CONTEXT_MENU = 0,   ///< menus, events, movies: full gamepad
++    MIKUPAN_TOUCH_CONTEXT_FIELD = 1,  ///< walking around
++    MIKUPAN_TOUCH_CONTEXT_FINDER = 2, ///< Camera Obscura raised
++};
++
++/// What the interaction button would do in the field.
++enum
++{
++    MIKUPAN_TOUCH_INTERACT_EXAMINE = 0,
++    MIKUPAN_TOUCH_INTERACT_PICK_UP = 1,
++    MIKUPAN_TOUCH_INTERACT_NEXT = 2,
++};
++
++/// Bits returned by MikuPanTouch_ConsumeActions.
++enum
++{
++    MIKUPAN_TOUCH_DO_INTERACT = 1 << 0,
++    MIKUPAN_TOUCH_DO_AIM = 1 << 1,     ///< level: camera wanted raised
++    MIKUPAN_TOUCH_DO_AIM_TAP = 1 << 2, ///< the aim button was just pressed
++    MIKUPAN_TOUCH_DO_RUN = 1 << 3,
++    MIKUPAN_TOUCH_DO_SHUTTER = 1 << 4,
++    MIKUPAN_TOUCH_DO_ABILITY = 1 << 5,
++    MIKUPAN_TOUCH_DO_FILM = 1 << 6,
+ };
+ 
+ typedef struct
+@@ -25,16 +55,22 @@ typedef struct
+     float knob_x; ///< sticks: knob offset from the centre
+     float knob_y;
+     int down;
+-    char label[8];
++    char label[12];
+ } MikuPanTouchControl;
+ 
+ typedef struct
+ {
+-    int mode;        ///< 0 auto (hide while a real gamepad is connected), 1 always, 2 off
+-    float opacity;   ///< 0.2 .. 1.0
+-    float size;      ///< 0.7 .. 1.4
+-    int right_stick; ///< show the right stick
+-    int mirror;      ///< swap the left and right sides
++    int mode;          ///< 0 auto (hide while a real gamepad is connected), 1 always, 2 off
++    float opacity;     ///< 0.2 .. 1.0
++    float size;        ///< 0.7 .. 1.4
++    int right_stick;   ///< show the right stick in the gamepad layout
++    int mirror;        ///< swap the left and right sides
++    float dead_zone;   ///< 0 .. 0.4, fraction of the stick radius
++    float stick_sens;  ///< 0.5 .. 2.0
++    float look_sens;   ///< 0.25 .. 3.0, swipe aiming
++    int run_toggle;    ///< 0 hold to run, 1 tap on / tap off
++    int aim_toggle;    ///< 0 hold to aim, 1 tap on / tap off
++    int haptics;       ///< vibrate on button presses
+ } MikuPanTouchSettings;
+ 
+ MikuPanTouchSettings* MikuPanTouch_Settings(void);
+@@ -43,12 +79,22 @@ void MikuPanTouch_SettingsChanged(void);
+ void MikuPanTouch_SettingsReset(void);
+ 
+ int MikuPanTouch_Active(void);
+-void MikuPanTouch_SetViewport(float width, float height);
++/// Window size and the margins to keep clear (notches, rounded corners).
++void MikuPanTouch_SetViewport(float width, float height, float left, float top,
++                              float right, float bottom);
+ int MikuPanTouch_Count(void);
+ void MikuPanTouch_Get(int index, MikuPanTouchControl* out);
+ /// Takes an SDL_Event. Returns 1 when the event was used up by the controls.
+ int MikuPanTouch_HandleEvent(const void* sdl_event);
+ 
++void MikuPanTouch_SetContext(int context, int interact);
++/// Actions held or tapped since the last call.
++int MikuPanTouch_ConsumeActions(void);
++/// Swipe since the last call, in screen heights. Returns 0 when there is none.
++int MikuPanTouch_ConsumeLook(float* dx, float* dy);
++/// Non-zero while a finger is on the screen and the controls are in use.
++int MikuPanTouch_FingerDown(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/mikupan/io/mikupan_controller.cpp b/src/mikupan/io/mikupan_controller.cpp
+index a20fc0c..b5b5ab5 100644
+--- a/src/mikupan/io/mikupan_controller.cpp
++++ b/src/mikupan/io/mikupan_controller.cpp
+@@ -1,6 +1,9 @@
+ #include "mikupan/mikupan_region.h"
+ #include "mikupan_controller.h"
+ #include "mikupan_finder_gyro.h"
++#include "mikupan/host/touchpad_api.h"
++#include "ingame/map/item_ctl.h"
++#include "ingame/map/find_ctl.h"
+ #include "SDL3/SDL_scancode.h"
+ #include "mikupan/mikupan_config.h"
+ #include "mikupan/debug/mikupan_logging_c.h"
+@@ -1168,10 +1171,48 @@ static void MikuPan_InjectSpecialAction(int *pressed_buttons, int action)
+     }
+ }
+ 
++void MikuPan_TouchUpdateContext(void)
++{
++    int context = MIKUPAN_TOUCH_CONTEXT_MENU;
++    int interact = MIKUPAN_TOUCH_INTERACT_EXAMINE;
++
++    if (sys_wrk.game_mode == GAME_MODE_INGAME
++        && ingame_wrk.mode == INGAME_MODE_NOMAL
++        && !MikuPan_UiIsMenuOpen()
++        && !MikuPan_RmlOptionsIsOpen()
++        && !MikuPan_RmlSaveLoadIsOpen()
++        && !MikuPan_RmlSavePointInputEnabled())
++    {
++        if (MikuPan_IsFinderInputMode())
++        {
++            context = MIKUPAN_TOUCH_CONTEXT_FINDER;
++        }
++        else
++        {
++            context = MIKUPAN_TOUCH_CONTEXT_FIELD;
++            if (plyr_wrk.mode == PMODE_MSG_DISP || find_wrk.mode != 0)
++            {
++                interact = MIKUPAN_TOUCH_INTERACT_NEXT;
++            }
++            else if (plyr_wrk.mode == PMODE_NORMAL
++                     && GetMapItemJudge() != 0xffff)
++            {
++                interact = MIKUPAN_TOUCH_INTERACT_PICK_UP;
++            }
++        }
++    }
++
++    MikuPanTouch_SetContext(context, interact);
++}
++
+ static void MikuPan_ApplySpecialActions(int *pressed_buttons,
+-                                        const bool *key_states)
++                                        const bool *key_states,
++                                        int touch)
+ {
+-    const SDL_MouseButtonFlags mouse_buttons = SDL_GetMouseState(NULL, NULL);
++    /* SDL also reports a finger as the left mouse button, which is bound to
++     * the shutter: ignore the mouse while the touch controls have a finger. */
++    const SDL_MouseButtonFlags mouse_buttons =
++        MikuPanTouch_FingerDown() ? 0 : SDL_GetMouseState(NULL, NULL);
+     int wheel_direction = 0;
+     if (runtime_wheel_steps > 0)
+     {
+@@ -1190,6 +1231,33 @@ static void MikuPan_ApplySpecialActions(int *pressed_buttons,
+     {
+         const MikuPan_InputBinding binding = mikupan_special_action_map[i];
+         down[i] = MikuPan_InputBindingDown(binding, key_states, mouse_buttons);
++        /* With a toggling camera setting only the press matters; with a
++         * holding one, whether the camera is still wanted. */
++        int touch_bit = 0;
++        switch (i)
++        {
++            case MIKUPAN_SPECIAL_ACTION_RAISE_CAMERA:
++                touch_bit = camera_activation_mode == MIKUPAN_CAMERA_ACTIVATION_TOGGLE
++                                    || binding.kind == MIKUPAN_INPUT_BIND_MOUSE_WHEEL
++                                ? MIKUPAN_TOUCH_DO_AIM_TAP
++                                : MIKUPAN_TOUCH_DO_AIM;
++                break;
++            case MIKUPAN_SPECIAL_ACTION_TAKE_PHOTO:
++                touch_bit = MIKUPAN_TOUCH_DO_SHUTTER;
++                break;
++            case MIKUPAN_SPECIAL_ACTION_FILM_NEXT:
++                touch_bit = MIKUPAN_TOUCH_DO_FILM;
++                break;
++            case MIKUPAN_SPECIAL_ACTION_SPECIAL_ABILITY:
++                touch_bit = MIKUPAN_TOUCH_DO_ABILITY;
++                break;
++            case MIKUPAN_SPECIAL_ACTION_RUN:
++                touch_bit = MIKUPAN_TOUCH_DO_RUN;
++                break;
++            default:
++                break;
++        }
++        down[i] = down[i] || (touch & touch_bit) != 0;
+         activated[i] = (down[i] && !special_action_previous_down[i])
+                        || (binding.kind == MIKUPAN_INPUT_BIND_MOUSE_WHEEL
+                            && binding.code == wheel_direction);
+@@ -1415,7 +1483,15 @@ int MikuPan_ReadController(unsigned char *rdata)
+         pressed_buttons[i] = pressed;
+     }
+ 
+-    MikuPan_ApplySpecialActions(pressed_buttons, key_states);
++    const int touch = MikuPanTouch_ConsumeActions();
++    MikuPan_ApplySpecialActions(pressed_buttons, key_states, touch);
++
++    if (touch & MIKUPAN_TOUCH_DO_INTERACT)
++    {
++        pressed_buttons[MIKUPAN_CONTROLLER_CROSS] = 1;
++        pressure[MIKUPAN_CONTROLLER_CROSS] = 255;
++        physical_down[MIKUPAN_CONTROLLER_CROSS] = 1;
++    }
+ 
+     if (key_states != NULL
+         && key_states[SDL_SCANCODE_BACKSPACE]
+diff --git a/src/mikupan/io/mikupan_controller.h b/src/mikupan/io/mikupan_controller.h
+index 49e98e3..fd53ee7 100644
+--- a/src/mikupan/io/mikupan_controller.h
++++ b/src/mikupan/io/mikupan_controller.h
+@@ -115,6 +115,8 @@ extern MikuPan_StickKeyboardBinding mikupan_stick_keyboard_map[MIKUPAN_STICK_COU
+ extern MikuPan_InputBinding         mikupan_special_action_map[MIKUPAN_SPECIAL_ACTION_COUNT];
+ 
+ int MikuPan_OpenController();
++/// Tells the on-screen controls what the game is doing, once per frame.
++void MikuPan_TouchUpdateContext(void);
+ int MikuPan_ReadController(unsigned char* rdata);
+ void MikuPan_ControllerProcessEvent(const SDL_Event* event);
+ void MikuPan_LegacyMouseBeginFrame(void);
+diff --git a/src/mikupan/ui/mikupan_rml_options.cpp b/src/mikupan/ui/mikupan_rml_options.cpp
+index fdd79db..39cb2ff 100644
+--- a/src/mikupan/ui/mikupan_rml_options.cpp
++++ b/src/mikupan/ui/mikupan_rml_options.cpp
+@@ -1665,9 +1665,61 @@ Page TouchPage(void)
+         },
+         TouchPercent));
+ 
++    rows.push_back(Heading("Sticks and Aiming"));
++    rows.push_back(Slider(
++        "Dead Zone", Fixed("How far the thumb moves before Miku does."),
++        0.0f, 0.4f, 0.05f,
++        [] { return MikuPanTouch_Settings()->dead_zone; },
++        [](float v) {
++            MikuPanTouch_Settings()->dead_zone = v;
++            MikuPanTouch_SettingsChanged();
++        },
++        TouchPercent));
++    rows.push_back(Slider(
++        "Stick Sensitivity", Fixed("Higher reaches full tilt with less travel."),
++        0.5f, 2.0f, 0.1f,
++        [] { return MikuPanTouch_Settings()->stick_sens; },
++        [](float v) {
++            MikuPanTouch_Settings()->stick_sens = v;
++            MikuPanTouch_SettingsChanged();
++        },
++        TouchPercent));
++    rows.push_back(Slider(
++        "Swipe Sensitivity", Fixed("How fast swiping turns the view."),
++        0.25f, 3.0f, 0.05f,
++        [] { return MikuPanTouch_Settings()->look_sens; },
++        [](float v) {
++            MikuPanTouch_Settings()->look_sens = v;
++            MikuPanTouch_SettingsChanged();
++        },
++        TouchPercent));
++    rows.push_back(Choice(
++        "Run Button", Fixed("Hold to run, or tap to switch running on and off."),
++        {"Hold", "Toggle"},
++        [] { return MikuPanTouch_Settings()->run_toggle; },
++        [](int v) {
++            MikuPanTouch_Settings()->run_toggle = v;
++            MikuPanTouch_SettingsChanged();
++        }));
++    rows.push_back(Choice(
++        "Aim Button", Fixed("Hold to keep the camera up, or tap to raise and lower."),
++        {"Hold", "Toggle"},
++        [] { return MikuPanTouch_Settings()->aim_toggle; },
++        [](int v) {
++            MikuPanTouch_Settings()->aim_toggle = v;
++            MikuPanTouch_SettingsChanged();
++        }));
++    rows.push_back(Toggle(
++        "Vibration", Fixed("Short buzz when a button is pressed."),
++        [] { return MikuPanTouch_Settings()->haptics != 0; },
++        [](bool on) {
++            MikuPanTouch_Settings()->haptics = on ? 1 : 0;
++            MikuPanTouch_SettingsChanged();
++        }));
++
+     rows.push_back(Heading("Layout"));
+     rows.push_back(Toggle(
+-        "Right Stick", Fixed("Show the right stick (aiming the camera)."),
++        "Right Stick", Fixed("Show the right stick in the gamepad layout."),
+         [] { return MikuPanTouch_Settings()->right_stick != 0; },
+         [](bool on) {
+             MikuPanTouch_Settings()->right_stick = on ? 1 : 0;
+diff --git a/src/mikupan/ui/mikupan_ui.cpp b/src/mikupan/ui/mikupan_ui.cpp
+index b166c6d..867689a 100644
+--- a/src/mikupan/ui/mikupan_ui.cpp
++++ b/src/mikupan/ui/mikupan_ui.cpp
+@@ -8,6 +8,7 @@
+ #include "implot.h"
+ #include "mikupan/rendering/mikupan_gpu.h"
+ #include "mikupan/host/touchpad_api.h"
++#include "mikupan/ui/mikupan_ui.h"
+ #include <cstring>
+ 
+ 
+@@ -146,7 +147,21 @@ void MikuPan_ImGui_ImplProcessEvent(SDL_Event* event)
+ void MikuPan_TouchOverlayDraw(void)
+ {
+     ImGuiIO& io = ImGui::GetIO();
+-    MikuPanTouch_SetViewport(io.DisplaySize.x, io.DisplaySize.y);
++    float inset[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    SDL_Window* window = MikuPan_GetUiWindow();
++    SDL_Rect safe;
++    int width = 0;
++    int height = 0;
++    if (window != nullptr && SDL_GetWindowSafeArea(window, &safe)
++        && SDL_GetWindowSize(window, &width, &height) && safe.w > 0 && safe.h > 0)
++    {
++        inset[0] = (float) safe.x;
++        inset[1] = (float) safe.y;
++        inset[2] = (float) (width - safe.x - safe.w);
++        inset[3] = (float) (height - safe.y - safe.h);
++    }
++    MikuPanTouch_SetViewport(io.DisplaySize.x, io.DisplaySize.y, inset[0],
++                             inset[1], inset[2], inset[3]);
+     if (!MikuPanTouch_Active())
+     {
+         return;
+@@ -209,6 +224,21 @@ void MikuPan_TouchOverlayDraw(void)
+             const float tw = (float) strlen(c.label) * fs * 0.55f;
+             dl->AddText(font, fs, ImVec2(c.x - tw * 0.5f, c.y - fs * 0.5f), line, c.label);
+         }
++        else if (c.kind == MIKUPAN_TOUCH_ACTION)
++        {
++            const float r = c.w * 0.5f;
++            dl->AddCircleFilled(mid, r, fill, 40);
++            dl->AddCircle(mid, r, line, 40, c.down ? th * 2.0f : th);
++            float fs = r * 0.42f;
++            ImVec2 text = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, c.label);
++            if (text.x > r * 1.7f)
++            {
++                fs *= r * 1.7f / text.x;
++                text = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, c.label);
++            }
++            dl->AddText(font, fs, ImVec2(c.x - text.x * 0.5f, c.y - text.y * 0.5f),
++                        line, c.label);
++        }
+         else
+         {
+             dl->AddCircle(mid, c.w * 0.5f, line, 24, th);
