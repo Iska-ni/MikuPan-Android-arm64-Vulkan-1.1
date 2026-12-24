@@ -9,6 +9,8 @@
 #include "mikupan_config.h"
 #include "mikupan/rendering/mikupan_font_identity.h"
 
+#include <SDL3/SDL.h>
+#include <sstream>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -756,8 +758,21 @@ bool SplitCategoryAndMsgNo(const std::string &msgid, std::string &category, int 
 bool LoadPoFile(const std::filesystem::path &path,
                 std::unordered_map<std::string, std::unordered_map<int, std::string>> &out)
 {
-    std::ifstream file(path, std::ios::binary);
-    if (!file.is_open()) return false;
+    std::stringstream file;
+    std::ifstream disk(path, std::ios::binary);
+    if (disk.is_open())
+    {
+        file << disk.rdbuf();
+    }
+    else
+    {
+        /* SDL can also read files packed inside the Android APK. */
+        size_t size = 0;
+        void *data = SDL_LoadFile(path.generic_string().c_str(), &size);
+        if (data == nullptr) return false;
+        file.write(static_cast<const char *>(data), size);
+        SDL_free(data);
+    }
 
     std::string current_id;
     std::string current_str;
@@ -993,7 +1008,13 @@ const CategoryBuffer *BuiltinEnglishSubtitles(int lang)
         std::unordered_map<std::string, std::unordered_map<int, std::string>> entries;
         const auto path = std::filesystem::u8path(MikuPan_GetBaseDirectory()) /
             "resources" / "text" / "english_subtitles.po";
-        if (!LoadPoFile(path, entries) || entries["ig_msg#53"].size() != kEnglishSubtitleCount)
+#ifdef __ANDROID__
+        /* APK assets are only found by their relative path. */
+        const std::filesystem::path asset = "resources/text/english_subtitles.po";
+#else
+        const std::filesystem::path &asset = path;
+#endif
+        if (!LoadPoFile(asset, entries) || entries["ig_msg#53"].size() != kEnglishSubtitleCount)
         {
             info_log("MikuPan_Subtitles: complete English subtitle PO unavailable, subtitles disabled");
             return result;
