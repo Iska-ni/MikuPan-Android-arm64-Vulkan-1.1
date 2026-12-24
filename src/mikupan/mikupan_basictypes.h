@@ -102,6 +102,8 @@ typedef struct
      * applies on the next launch. */
     char gpu_driver[32];
     int gpu_debug;
+    /* One-shot: run the OpenGL ES self-test at the next start. */
+    int gles_test;
     int finder_viewport_mask_mode; /* MikuPan_FinderViewportMaskMode */
     int hd_font_textures;
     int aspect_mode;     /* MikuPan_AspectMode */
