@@ -1,6 +1,9 @@
 #include "mikupan/mikupan_region.h"
 #include "mikupan_ui_saves.h"
 #include "mikupan_ui_settings.h"
+#ifdef __ANDROID__
+#include "mikupan/glgpu/mikupan_glgpu.h"
+#endif
 
 #include "typedefs.h"
 
@@ -866,6 +869,32 @@ static const char* const kGpuUnsupportedSuffix5[5] = {
     " (no compatible)", " (non supportato)",
 };
 
+/* The OpenGL ES device is not a real SDL_GPU device, so never hand it to SDL. */
+static const char* MikuPan_UiActiveGpuDriver(void)
+{
+#ifdef __ANDROID__
+    if (mpgpu_is_gles())
+    {
+        return "opengles";
+    }
+#endif
+    SDL_GPUDevice* device = MikuPan_GPUGetDevice();
+    return device != NULL ? SDL_GetGPUDeviceDriver(device) : NULL;
+}
+
+/* "opengles" is a renderer of our own; anything else is an SDL_GPU driver. */
+static void MikuPan_UiStoreGpuChoice(const char* name)
+{
+    const bool gles = SDL_strcmp(name, "opengles") == 0;
+    mikupan_configuration.renderer.gpu_api = gles ? 1 : 0;
+    mikupan_configuration.renderer.gles_pending = 0;
+    if (!gles)
+    {
+        snprintf(mikupan_configuration.renderer.gpu_driver,
+                 sizeof(mikupan_configuration.renderer.gpu_driver), "%s", name);
+    }
+}
+
 static void MikuPan_ApplyGpuDriverLabels(void)
 {
     const int lang = MikuPan_GetUiLanguage();
@@ -876,7 +905,10 @@ static void MikuPan_ApplyGpuDriverLabels(void)
     for (int idx = 1; idx < gpu_driver_count; idx++)
     {
         snprintf(gpu_driver_labels[idx], sizeof(gpu_driver_labels[idx]),
-                 "%s%s", MikuPan_GpuDriverDisplayName(gpu_driver_names[idx]),
+                 "%s%s",
+                 SDL_strcmp(gpu_driver_names[idx], "opengles") == 0
+                     ? "OpenGL ES 3.2"
+                     : MikuPan_GpuDriverDisplayName(gpu_driver_names[idx]),
                  gpu_driver_supported[idx] ? "" : kGpuUnsupportedSuffix5[lang]);
     }
 }
@@ -893,8 +925,7 @@ static void MikuPan_PopulateGpuDriverList(void)
     gpu_driver_count = 1;
     gpu_driver_selected = 0;
 
-    SDL_GPUDevice* device = MikuPan_GPUGetDevice();
-    const char* active_driver = device ? SDL_GetGPUDeviceDriver(device) : NULL;
+    const char* active_driver = MikuPan_UiActiveGpuDriver();
     const int n = SDL_GetNumGPUDrivers();
     for (int i = 0; i < n && gpu_driver_count <= MIKUPAN_MAX_GPU_DRIVERS; i++)
     {
@@ -927,6 +958,20 @@ static void MikuPan_PopulateGpuDriverList(void)
         gpu_driver_count++;
     }
 
+#ifdef __ANDROID__
+    if (gpu_driver_count <= MIKUPAN_MAX_GPU_DRIVERS)
+    {
+        const int idx = gpu_driver_count++;
+        snprintf(gpu_driver_names[idx], sizeof(gpu_driver_names[idx]),
+                 "opengles");
+        gpu_driver_supported[idx] = 1;
+        if (mikupan_configuration.renderer.gpu_api == 1)
+        {
+            gpu_driver_selected = idx;
+        }
+    }
+#endif
+
     MikuPan_ApplyGpuDriverLabels();
 }
 
@@ -947,9 +992,7 @@ static void MikuPan_UiGpuBackendCombo(void)
                                   ImVec2{0, 0}))
             {
                 gpu_driver_selected = i;
-                snprintf(mikupan_configuration.renderer.gpu_driver,
-                         sizeof(mikupan_configuration.renderer.gpu_driver),
-                         "%s", gpu_driver_names[i]);
+                MikuPan_UiStoreGpuChoice(gpu_driver_names[i]);
             }
 
             if (!gpu_driver_supported[i])
@@ -966,17 +1009,12 @@ static void MikuPan_UiGpuBackendCombo(void)
         igEndCombo();
     }
 
-    SDL_GPUDevice* device = MikuPan_GPUGetDevice();
-    const char* active =
-        (device != NULL) ? SDL_GetGPUDeviceDriver(device) : NULL;
+    const char* active = MikuPan_UiActiveGpuDriver();
     igTextDisabled("Active: %s", (active != NULL)
                                      ? MikuPan_GpuDriverDisplayName(active)
                                      : "none");
 
-    if (gpu_driver_names[gpu_driver_selected][0] != '\0'
-        && (active == NULL
-            || SDL_strcasecmp(gpu_driver_names[gpu_driver_selected], active)
-                   != 0))
+    if (MikuPan_IsGpuDriverRestartPending())
     {
         igTextDisabled("Save Configuration and restart to apply");
     }
@@ -2255,26 +2293,31 @@ int MikuPan_SelectGpuDriverOption(int index)
     }
 
     gpu_driver_selected = index;
-    snprintf(mikupan_configuration.renderer.gpu_driver,
-             sizeof(mikupan_configuration.renderer.gpu_driver), "%s",
-             gpu_driver_names[index]);
+    MikuPan_UiStoreGpuChoice(gpu_driver_names[index]);
     return 1;
 }
 
 const char* MikuPan_GetActiveGpuDriverLabel(void)
 {
-    SDL_GPUDevice* device = MikuPan_GPUGetDevice();
-    const char* active = (device != NULL) ? SDL_GetGPUDeviceDriver(device) : NULL;
+    const char* active = MikuPan_UiActiveGpuDriver();
+    if (active != NULL && SDL_strcmp(active, "opengles") == 0)
+    {
+        return "OpenGL ES 3.2";
+    }
     return active != NULL ? MikuPan_GpuDriverDisplayName(active) : "none";
 }
 
 int MikuPan_IsGpuDriverRestartPending(void)
 {
-    SDL_GPUDevice* device = MikuPan_GPUGetDevice();
-    const char* active = (device != NULL) ? SDL_GetGPUDeviceDriver(device) : NULL;
+    const char* active = MikuPan_UiActiveGpuDriver();
+    const char* chosen = gpu_driver_names[gpu_driver_selected];
 
-    return gpu_driver_names[gpu_driver_selected][0] != '\0'
-           && (active == NULL
+    /* "Automatic" means Vulkan here, so it also needs a restart from GLES. */
+    if (chosen[0] == '\0')
+    {
+        return active != NULL && SDL_strcmp(active, "opengles") == 0;
+    }
+    return (active == NULL
                || SDL_strcasecmp(gpu_driver_names[gpu_driver_selected], active)
                       != 0);
 }
