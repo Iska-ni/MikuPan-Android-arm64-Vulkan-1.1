@@ -16,7 +16,7 @@
     X(glBindFramebuffer) X(glBindSampler) X(glBindTexture) \
     X(glBindVertexArray) X(glBindVertexBuffer) X(glBlendColor) \
     X(glBlendEquationSeparate) X(glBlendFuncSeparate) X(glBlitFramebuffer) \
-    X(glBufferData) X(glBufferSubData) X(glClearBufferfi) X(glClearBufferfv) \
+    X(glBufferData) X(glBufferSubData) X(glMapBufferRange) X(glUnmapBuffer) X(glClearBufferfi) X(glClearBufferfv) \
     X(glClearBufferiv) X(glColorMask) X(glCompileShader) \
     X(glCopyImageSubData) X(glCreateProgram) X(glCreateShader) X(glCullFace) \
     X(glDeleteBuffers) X(glDeleteProgram) X(glDeleteSamplers) \
@@ -673,7 +673,7 @@ SDL_GPUCopyPass *gl_BeginGPUCopyPass(SDL_GPUCommandBuffer *)
 }
 void gl_EndGPUCopyPass(SDL_GPUCopyPass *) {}
 
-void gl_UploadToGPUBuffer(SDL_GPUCopyPass *,
+void gl_UploadToGPUBuffer(SDL_GPUCopyPass *copy_pass,
                           const SDL_GPUTransferBufferLocation *source,
                           const SDL_GPUBufferRegion *target, bool cycle)
 {
@@ -681,6 +681,21 @@ void gl_UploadToGPUBuffer(SDL_GPUCopyPass *,
     const Uint8 *data =
         Get(source->transfer_buffer)->data.data() + source->offset;
     gl.glBindBuffer(GL_COPY_WRITE_BUFFER, b->id);
+    /* A NULL copy pass marks a streaming append: no earlier draw reads this
+     * range, so write it without waiting for the GPU. */
+    if (!copy_pass && !cycle)
+    {
+        void *dst = gl.glMapBufferRange(
+            GL_COPY_WRITE_BUFFER, target->offset, target->size,
+            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT |
+                GL_MAP_UNSYNCHRONIZED_BIT);
+        if (dst)
+        {
+            SDL_memcpy(dst, data, target->size);
+            gl.glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+            return;
+        }
+    }
     if (cycle && target->offset == 0 && target->size == b->size)
         gl.glBufferData(GL_COPY_WRITE_BUFFER, b->size, data, GL_DYNAMIC_DRAW);
     else
