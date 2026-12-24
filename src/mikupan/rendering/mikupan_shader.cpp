@@ -83,6 +83,10 @@ typedef struct
  * preference when a device supports several. The MSL entry point is "main0":
  * SPIRV-Cross renames main, which is a reserved word in MSL. */
 static const MikuPan_ShaderFormatInfo kShaderFormats[] = {
+#ifdef __ANDROID__
+    /* The OpenGL ES layer reports only this one: GLSL ES source text. */
+    {SDL_GPU_SHADERFORMAT_PRIVATE, "gles", ".glsl", "main"},
+#endif
     {SDL_GPU_SHADERFORMAT_SPIRV, "spirv", ".spv", "main"},
     {SDL_GPU_SHADERFORMAT_DXIL, "dxil", ".dxil", "main"},
     {SDL_GPU_SHADERFORMAT_MSL, "msl", ".msl", "main0"},

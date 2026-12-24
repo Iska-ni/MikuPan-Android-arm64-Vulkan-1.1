@@ -20,6 +20,9 @@
 #include "mikupan/ui/mikupan_ui_debug.h"
 #include "mikupan_gpu.h"
 #include "mikupan_gles_test.h"
+#ifdef __ANDROID__
+#include "mikupan/glgpu/mikupan_glgpu.h"
+#endif
 #include "mikupan_profiler.h"
 #include "mikupan_renderer_internal.h"
 #include "mikupan_shader.h"
@@ -418,7 +421,43 @@ SDL_AppResult MikuPan_Init()
     if (mikupan_render.window == NULL)
     {
 #ifdef __ANDROID__
-        if (mikupan_configuration.renderer.gles_test)
+        auto &renderer = mikupan_configuration.renderer;
+        if (renderer.gpu_api == 1 && renderer.gles_pending)
+        {
+            renderer.gpu_api = 0;
+            renderer.gles_pending = 0;
+            MikuPan_SaveConfiguration(NULL);
+            SDL_ShowSimpleMessageBox(
+                SDL_MESSAGEBOX_WARNING, "Using Vulkan",
+                "OpenGL ES did not finish starting last time, so the "
+                "renderer was set back to Vulkan.",
+                NULL);
+        }
+        if (renderer.gpu_api == 1)
+        {
+            renderer.gles_pending = 1;
+            if (MikuPan_SaveConfiguration(NULL))
+            {
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                                    SDL_GL_CONTEXT_PROFILE_ES);
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+                SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+                config_window_flags |= SDL_WINDOW_OPENGL;
+                mpgpu_set_gles(1);
+                mpgpu_on_stable([] {
+                    mikupan_configuration.renderer.gles_pending = 0;
+                    MikuPan_SaveConfiguration(NULL);
+                });
+            }
+            else
+            {
+                SDL_ShowSimpleMessageBox(
+                    SDL_MESSAGEBOX_WARNING, "Using Vulkan",
+                    "The settings file could not be written.", NULL);
+            }
+        }
+        else if (renderer.gles_test)
         {
             /* Cleared and saved first, so a driver crash cannot loop. */
             mikupan_configuration.renderer.gles_test = 0;
