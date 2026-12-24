@@ -275,6 +275,9 @@ void RenameInstance(std::string &s, const std::string &name)
 
 std::string Adapt(std::string s, bool vertex)
 {
+    /* A Windows checkout gives these files CRLF endings, and the edits below
+     * assume LF: "_fs" would land after the CR and split the block name. */
+    Replace(s, "\r", "");
     if (vertex)
     {
         Replace(s, "void main()", "void mp_main()");
