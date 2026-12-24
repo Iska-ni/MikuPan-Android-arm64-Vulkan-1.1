@@ -12,7 +12,7 @@
 #include "mikupan_glgpu_impl.h"
 
 #define GL_FUNCS(X) \
-    X(glActiveTexture) X(glAttachShader) X(glBindBuffer) X(glBindBufferBase) \
+    X(glActiveTexture) X(glAttachShader) X(glBindBuffer) X(glBindBufferBase) X(glBindBufferRange) \
     X(glBindFramebuffer) X(glBindSampler) X(glBindTexture) \
     X(glBindVertexArray) X(glBindVertexBuffer) X(glBlendColor) \
     X(glBlendEquationSeparate) X(glBlendFuncSeparate) X(glBlitFramebuffer) \
@@ -435,8 +435,13 @@ void Present()
         stable_callback();
 }
 
+bool vertex_dirty = true; /* pipeline or vertex buffers changed */
+
 void ApplyVertexState()
 {
+    if (!vertex_dirty)
+        return;
+    vertex_dirty = false;
     unsigned wanted = 0;
     for (const SDL_GPUVertexAttribute &a : pipeline->attributes)
     {
@@ -465,13 +470,55 @@ void ApplyVertexState()
     }
 }
 
+/* All uniform pushes go into one ring, so a push costs one unsynchronized
+ * write instead of a buffer reallocation. */
+const GLintptr kRingSize = 8 * 1024 * 1024;
+const GLintptr kRingAlign = 256; /* largest alignment ES allows to require */
+GLintptr ring_head = -1;         /* -1: storage not allocated yet */
+std::vector<Uint8> uniform_copy[2][4];
+
+void WriteUniform(int stage, Uint32 slot)
+{
+    const std::vector<Uint8> &u = uniform_copy[stage][slot];
+    const GLsizeiptr length = u.size();
+    void *dst = gl.glMapBufferRange(GL_UNIFORM_BUFFER, ring_head, length,
+                                    GL_MAP_WRITE_BIT
+                                        | GL_MAP_INVALIDATE_RANGE_BIT
+                                        | GL_MAP_UNSYNCHRONIZED_BIT);
+    if (dst)
+    {
+        SDL_memcpy(dst, u.data(), length);
+        gl.glUnmapBuffer(GL_UNIFORM_BUFFER);
+    }
+    else
+        gl.glBufferSubData(GL_UNIFORM_BUFFER, ring_head, length, u.data());
+    gl.glBindBufferRange(GL_UNIFORM_BUFFER, stage * 4 + slot, ubo[0][0],
+                         ring_head, length);
+    ring_head += (length + kRingAlign - 1) / kRingAlign * kRingAlign;
+}
+
 void PushUniform(int stage, Uint32 slot, const void *data, Uint32 length)
 {
-    if (slot >= 4)
+    if (slot >= 4 || length == 0)
         return;
-    gl.glBindBuffer(GL_UNIFORM_BUFFER, ubo[stage][slot]);
-    gl.glBufferData(GL_UNIFORM_BUFFER, length, data, GL_STREAM_DRAW);
-    gl.glBindBufferBase(GL_UNIFORM_BUFFER, stage * 4 + slot, ubo[stage][slot]);
+    std::vector<Uint8> &u = uniform_copy[stage][slot];
+    if (u.size() == length && SDL_memcmp(u.data(), data, length) == 0)
+        return; /* same values are already bound */
+    const Uint8 *bytes = static_cast<const Uint8 *>(data);
+    u.assign(bytes, bytes + length);
+    gl.glBindBuffer(GL_UNIFORM_BUFFER, ubo[0][0]);
+    if (ring_head < 0 || ring_head + static_cast<GLintptr>(length) > kRingSize)
+    {
+        /* New storage; every bound slot has to be written again. */
+        gl.glBufferData(GL_UNIFORM_BUFFER, kRingSize, nullptr, GL_STREAM_DRAW);
+        ring_head = 0;
+        for (int st = 0; st < 2; st++)
+            for (Uint32 sl = 0; sl < 4; sl++)
+                if (!uniform_copy[st][sl].empty())
+                    WriteUniform(st, sl);
+        return;
+    }
+    WriteUniform(stage, slot);
 }
 } // namespace
 
@@ -548,6 +595,11 @@ void gl_DestroyGPUDevice(SDL_GPUDevice *)
     programs.clear();
     pipeline = nullptr;
     enabled_attributes = 0;
+    vertex_dirty = true;
+    ring_head = -1;
+    for (auto &stage : uniform_copy)
+        for (auto &u : stage)
+            u.clear();
     present_pending = false;
 }
 
@@ -918,6 +970,7 @@ SDL_GPURenderPass *gl_BeginGPURenderPass(
     SDL_GPUCommandBuffer *, const SDL_GPUColorTargetInfo *colors, Uint32 count,
     const SDL_GPUDepthStencilTargetInfo *ds)
 {
+    vertex_dirty = true;
     const Texture *color = count ? Get(colors[0].texture) : nullptr;
     const Texture *depth = ds ? Get(ds->texture) : nullptr;
     Attach(GL_FRAMEBUFFER, draw_fbo, GL_COLOR_ATTACHMENT0,
@@ -963,6 +1016,7 @@ void gl_EndGPURenderPass(SDL_GPURenderPass *) { pipeline = nullptr; }
 void gl_BindGPUGraphicsPipeline(SDL_GPURenderPass *,
                                 SDL_GPUGraphicsPipeline *handle)
 {
+    vertex_dirty = true;
     pipeline = reinterpret_cast<Pipeline *>(handle);
     const Pipeline &p = *pipeline;
     gl.glUseProgram(p.program);
@@ -1050,6 +1104,7 @@ void gl_SetGPUBlendConstants(SDL_GPURenderPass *, SDL_FColor c)
 void gl_BindGPUVertexBuffers(SDL_GPURenderPass *, Uint32 first,
                              const SDL_GPUBufferBinding *bindings, Uint32 n)
 {
+    vertex_dirty = true;
     for (Uint32 i = 0; i < n && first + i < 8; i++)
         streams[first + i] = bindings[i];
 }
