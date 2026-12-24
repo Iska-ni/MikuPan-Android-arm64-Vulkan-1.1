@@ -259,6 +259,20 @@ void Replace(std::string &s, const std::string &from, const std::string &to)
         s.replace(at, from.size(), to);
 }
 
+/* Replaces "name." and "} name;" where name is a whole identifier. */
+void RenameInstance(std::string &s, const std::string &name)
+{
+    for (size_t at = 0; (at = s.find(name, at)) != std::string::npos;
+         at += name.size())
+    {
+        const char before = at ? s[at - 1] : ' ';
+        const size_t end = at + name.size();
+        if (!SDL_isalnum(before) && before != '_' && before != '.'
+            && end < s.size() && (s[end] == '.' || s[end] == ';'))
+            s.insert(end, "_fs");
+    }
+}
+
 std::string Adapt(std::string s, bool vertex)
 {
     if (vertex)
@@ -281,11 +295,21 @@ std::string Adapt(std::string s, bool vertex)
         {
             s.insert(end, "_fs");
             s[digit] = static_cast<char>(s[digit] + 4);
+            /* The instance name after "}" must differ from the vertex
+             * stage's too, since it now has a different block type. */
+            const size_t close = s.find("\n} ", end);
+            const size_t semi = close == std::string::npos
+                                    ? close
+                                    : s.find(';', close);
+            if (semi != std::string::npos)
+                RenameInstance(s, s.substr(close + 3, semi - close - 3));
         }
         at = digit;
     }
     return s;
 }
+
+void Report(const char *what);
 
 GLuint Compile(GLenum stage, const std::string &source)
 {
@@ -300,7 +324,7 @@ GLuint Compile(GLenum stage, const std::string &source)
     char log[1024] = "";
     gl.glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
     SDL_SetError("GLES shader: %s", log);
-    SDL_Log("GLES shader: %s", log);
+    Report((std::string("Shader compile: ") + log).c_str());
     gl.glDeleteShader(shader);
     return 0;
 }
@@ -329,7 +353,7 @@ GLuint Program(const std::string &vertex, const std::string &fragment)
         char log[1024] = "";
         gl.glGetProgramInfoLog(program, sizeof(log), nullptr, log);
         SDL_SetError("GLES link: %s", log);
-        SDL_Log("GLES link: %s", log);
+        Report((std::string("Shader link: ") + log).c_str());
         gl.glDeleteProgram(program);
         return 0;
     }
@@ -348,6 +372,18 @@ GLuint Program(const std::string &vertex, const std::string &fragment)
     }
     programs[key] = program;
     return program;
+}
+
+/* Startup failures are otherwise only visible in the log. Shown once. */
+void Report(const char *what)
+{
+    static bool shown;
+    SDL_Log("%s", what);
+    if (!shown)
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "OpenGL ES error",
+                                 std::string(what).substr(0, 700).c_str(),
+                                 window);
+    shown = true;
 }
 
 /* --- helpers ----------------------------------------------------------- */
@@ -655,6 +691,10 @@ SDL_GPUTexture *gl_CreateGPUTexture(SDL_GPUDevice *,
         || !CreateStorage(t, info->usage))
     {
         SDL_SetError("GLES: unsupported texture %d", (int)info->format);
+        Report(("Unsupported texture: format " + std::to_string(info->format)
+                + ", type " + std::to_string(info->type) + ", samples "
+                + std::to_string(info->sample_count))
+                   .c_str());
         return nullptr;
     }
     return reinterpret_cast<SDL_GPUTexture *>(new Texture(t));
