@@ -230,6 +230,7 @@ Format VertexFormat(SDL_GPUVertexElementFormat f)
 }
 
 /* --- shader text ------------------------------------------------------- */
+/* No Y negation here: ImGui's own flip and the GL backend's flip cancel. */
 const char *kImGuiVertex =
     "#version 320 es\n"
     "layout(location = 0) in vec2 aPos;\n"
@@ -241,7 +242,6 @@ const char *kImGuiVertex =
     "void main() {\n"
     "  vColor = aColor; vUV = aUV;\n"
     "  gl_Position = vec4(aPos * scale + move, 0.0, 1.0);\n"
-    "  gl_Position.y = -gl_Position.y;\n"
     "}\n";
 const char *kImGuiFragment =
     "#version 320 es\n"
@@ -338,6 +338,7 @@ GLuint Program(const std::string &vertex, const std::string &fragment)
     const auto found = programs.find(key);
     if (found != programs.end())
         return found->second;
+    programs[key] = 0; /* stays 0 if the build fails: do not retry */
 
     const GLuint vs = Compile(GL_VERTEX_SHADER, vertex);
     const GLuint fs = vs ? Compile(GL_FRAGMENT_SHADER, fragment) : 0;
