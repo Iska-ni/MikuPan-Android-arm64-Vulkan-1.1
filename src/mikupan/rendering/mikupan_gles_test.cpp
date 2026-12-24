@@ -8,6 +8,7 @@
 
 #include "mikupan/debug/mikupan_logging_c.h"
 #include "mikupan/io/mikupan_file_c.h"
+#include "mikupan_gles_device.h"
 #include "mikupan_shader.h"
 
 MIKUPAN_NAMESPACE_BEGIN
@@ -100,6 +101,10 @@ std::string TestPrograms(int &passed)
     }
     return first_error;
 }
+void *GetProc(const char *name)
+{
+    return reinterpret_cast<void *>(SDL_GL_GetProcAddress(name));
+}
 } // namespace
 
 void MikuPan_GLESSelfTest(void)
@@ -134,11 +139,17 @@ void MikuPan_GLESSelfTest(void)
                  + "\nShader programs: " + std::to_string(passed) + "/"
                  + std::to_string(static_cast<int>(MAX_SHADER_PROGRAMS))
                  + "\nVertex storage blocks: " + std::to_string(vertex_ssbos);
+        const char *resources = MikuPan_GlesInit(GetProc)
+                                    ? MikuPan_GlesDeviceCheck()
+                                    : "loading functions";
+        report += std::string("\nResources: ")
+                  + (resources != nullptr ? resources : "ok");
         if (!error.empty())
             report += "\n\n" + error.substr(0, 600);
 
-        /* Green: every program linked. Red: at least one failed. */
-        const bool good = passed == MAX_SHADER_PROGRAMS;
+        /* Green: everything passed. Red: something failed. */
+        const bool good =
+            passed == MAX_SHADER_PROGRAMS && resources == nullptr;
         GL(glClearColor)(good ? 0.0f : 0.6f, good ? 0.5f : 0.0f, 0.0f, 1.0f);
         GL(glClear)(GL_COLOR_BUFFER_BIT);
         SDL_GL_SwapWindow(window);
