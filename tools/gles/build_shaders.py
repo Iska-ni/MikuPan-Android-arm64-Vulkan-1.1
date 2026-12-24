@@ -29,6 +29,21 @@ def convert(name):
     if name.endswith(".vert"):
         cmd.append("--fixup-clipspace")  # Vulkan depth 0..1 -> GL -1..1
     subprocess.run(cmd, check=True)
+    path = OUT / f"{name}.glsl"
+    path.write_text(use_texture_buffers(path.read_text()))
+
+
+def use_texture_buffers(source):
+    """GLES 3.2 allows zero vertex storage blocks, but always has samplerBuffer.
+
+    Read-only vec4 arrays become texture buffers (RGBA32F on the CPU side).
+    """
+    block = re.compile(r"layout\([^)]*std430\) readonly buffer \w+\s*"
+                       r"\{\s*vec4 _m0\[\];\s*\} (\w+);")
+    for name in block.findall(source):
+        source = re.sub(rf"\b{name}\._m0\[([^\[\]]+)\]",
+                        rf"texelFetch({name}, int(\1))", source)
+    return block.sub(r"uniform highp samplerBuffer \1;", source)
 
 
 class GLES:
@@ -95,7 +110,7 @@ def main():
         fs, fs_log = gles.shader("frag", sources[1])
         log = vs_log + fs_log or gles.link(vs, fs)
         failures += bool(log)
-        note = " [uses storage buffer]" if re.search(r"\bbuffer\s+\w+", sources[0]) else ""
+        note = " [still uses a storage buffer]" if re.search(r"\bbuffer\s+\w+", sources[0]) else ""
         print(f"{'FAIL' if log else 'ok  '} {vert} + {frag}{note}")
         if log:
             print(log)
