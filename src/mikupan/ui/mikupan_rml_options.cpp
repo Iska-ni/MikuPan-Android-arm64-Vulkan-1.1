@@ -1246,6 +1246,13 @@ Page DisplayPage(void)
         [](bool on) { MikuPan_SetVsync(on ? 1 : 0); }));
 #ifdef __ANDROID__
     rows.push_back(Toggle(
+        "OpenGL ES Renderer", Fixed("Experimental. Takes effect after closing and reopening the app."),
+        [] { return mikupan_configuration.renderer.gpu_api == 1; },
+        [](bool on) {
+            mikupan_configuration.renderer.gpu_api = on ? 1 : 0;
+            mikupan_configuration.renderer.gles_pending = 0;
+        }));
+    rows.push_back(Toggle(
         "OpenGL ES Test", Fixed("Check OpenGL ES support once at the next start. The game still uses Vulkan."),
         [] { return mikupan_configuration.renderer.gles_test != 0; },
         [](bool on) { mikupan_configuration.renderer.gles_test = on ? 1 : 0; }));
