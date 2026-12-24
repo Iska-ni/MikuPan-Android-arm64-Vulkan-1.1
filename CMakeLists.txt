@@ -309,6 +309,7 @@ set(MIKUPAN_SOURCES
         src/mikupan/rendering/mikupan_profiler.cpp
         src/mikupan/rendering/mikupan_gpu.cpp
         src/mikupan/rendering/mikupan_gles_test.cpp
+        src/mikupan/rendering/mikupan_gles_device.cpp
         src/mikupan/rendering/mikupan_camera.cpp
         src/mikupan/rendering/mikupan_debug_draw.cpp
         src/mikupan/rendering/mikupan_flashlight_dust.cpp
