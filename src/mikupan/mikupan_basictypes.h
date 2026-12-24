@@ -104,6 +104,10 @@ typedef struct
     int gpu_debug;
     /* One-shot: run the OpenGL ES self-test at the next start. */
     int gles_test;
+    /* 0 = Vulkan, 1 = OpenGL ES 3.2. Read at startup. */
+    int gpu_api;
+    /* Set while an OpenGL ES start has not yet proved itself. */
+    int gles_pending;
     int finder_viewport_mask_mode; /* MikuPan_FinderViewportMaskMode */
     int hd_font_textures;
     int aspect_mode;     /* MikuPan_AspectMode */

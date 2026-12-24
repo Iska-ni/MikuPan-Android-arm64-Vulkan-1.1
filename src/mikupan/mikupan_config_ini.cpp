@@ -203,6 +203,8 @@ bool TryLoadConfigurationFile(const std::filesystem::path& path)
                 sizeof(mikupan_configuration.renderer.gpu_driver));
     ApplyValue(ini, "renderer", "gpu_debug", mikupan_configuration.renderer.gpu_debug);
     ApplyValue(ini, "renderer", "gles_test", mikupan_configuration.renderer.gles_test);
+    ApplyValue(ini, "renderer", "gpu_api", mikupan_configuration.renderer.gpu_api);
+    ApplyValue(ini, "renderer", "gles_pending", mikupan_configuration.renderer.gles_pending);
     ApplyValue(ini, "renderer", "finder_viewport_mask_mode",
                mikupan_configuration.renderer.finder_viewport_mask_mode);
     ApplyValue(ini, "renderer", "hd_font_textures",
@@ -437,6 +439,8 @@ bool TrySaveConfigurationFile(const std::filesystem::path& path)
         mikupan_configuration.renderer.gpu_driver;
     SetValue(ini, "renderer", "gpu_debug", mikupan_configuration.renderer.gpu_debug);
     SetValue(ini, "renderer", "gles_test", mikupan_configuration.renderer.gles_test);
+    SetValue(ini, "renderer", "gpu_api", mikupan_configuration.renderer.gpu_api);
+    SetValue(ini, "renderer", "gles_pending", mikupan_configuration.renderer.gles_pending);
     SetValue(ini, "renderer", "finder_viewport_mask_mode",
              mikupan_configuration.renderer.finder_viewport_mask_mode);
     SetValue(ini, "renderer", "hd_font_textures",
