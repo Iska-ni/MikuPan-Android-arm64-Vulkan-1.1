@@ -118,7 +118,7 @@ SDL_GPUDevice * mpgpu_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool deb
 }
 SDL_GPUDevice * mpgpu_CreateGPUDeviceWithProperties(SDL_PropertiesID props)
 {
-    if (mpgpu_is_gles()) { (void)props; SDL_Log("GLES: SDL_CreateGPUDeviceWithProperties is not implemented"); return {}; }
+    if (mpgpu_is_gles()) { return gl_CreateGPUDeviceWithProperties(props); }
     return SDL_CreateGPUDeviceWithProperties(props);
 }
 void mpgpu_DestroyGPUDevice(SDL_GPUDevice *device)

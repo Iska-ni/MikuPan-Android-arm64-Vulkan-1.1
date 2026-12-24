@@ -3,6 +3,7 @@
 #include <SDL3/SDL_gpu.h>
 bool gl_GPUSupportsShaderFormats(SDL_GPUShaderFormat format_flags, const char *name);
 SDL_GPUDevice * gl_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_mode, const char *name);
+SDL_GPUDevice * gl_CreateGPUDeviceWithProperties(SDL_PropertiesID props);
 void gl_DestroyGPUDevice(SDL_GPUDevice *device);
 int gl_GetNumGPUDrivers(void);
 const char * gl_GetGPUDriver(int index);

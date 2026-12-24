@@ -481,6 +481,11 @@ SDL_GPUDevice *gl_CreateGPUDevice(SDL_GPUShaderFormat, bool, const char *)
 {
     return Dummy<SDL_GPUDevice>();
 }
+/* The Android build patches the game to create its device this way. */
+SDL_GPUDevice *gl_CreateGPUDeviceWithProperties(SDL_PropertiesID)
+{
+    return Dummy<SDL_GPUDevice>();
+}
 const char *gl_GetGPUDeviceDriver(SDL_GPUDevice *) { return "opengles"; }
 const char *gl_GetGPUDriver(int) { return "opengles"; }
 int gl_GetNumGPUDrivers(void) { return 1; }
