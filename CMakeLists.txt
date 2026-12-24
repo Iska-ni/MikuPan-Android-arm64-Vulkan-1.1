@@ -445,6 +445,31 @@ add_custom_target(mikupan_version
 )
 
 # Keep the regional code and data isolated while sharing third-party libraries.
+# OpenGL ES 3.2 behind the SDL_GPU calls. Android only; compiled once and
+# shared by both engines and ImGui.
+if(ANDROID)
+    set(glgpu_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/mikupan/glgpu")
+    add_library(mikupan_glgpu STATIC
+            ${glgpu_dir}/mikupan_glgpu.cpp
+            ${glgpu_dir}/mikupan_glgpu_dispatch.cpp)
+    target_link_libraries(mikupan_glgpu PUBLIC SDL3::SDL3)
+    target_link_libraries(cimgui PUBLIC mikupan_glgpu)
+
+    set(glgpu_redirect "-include;${glgpu_dir}/mikupan_glgpu_redirect.h")
+    set_source_files_properties(
+            src/mikupan/rendering/mikupan_gpu.cpp
+            src/mikupan/rendering/mikupan_renderer.cpp
+            src/mikupan/rendering/mikupan_shader.cpp
+            src/mikupan/ui/mikupan_ui.cpp
+            src/mikupan/ui/mikupan_ui_save_preview.cpp
+            src/mikupan/ui/mikupan_ui_settings.cpp
+            PROPERTIES COMPILE_OPTIONS "${glgpu_redirect}")
+    set_source_files_properties(
+            ${cimgui_src_SOURCE_DIR}/imgui/backends/imgui_impl_sdlgpu3.cpp
+            PROPERTIES COMPILE_OPTIONS "${glgpu_redirect}"
+            COMPILE_DEFINITIONS MIKUPAN_GLGPU_IMGUI)
+endif()
+
 function(mikupan_add_engine region data_directory factory)
     set(engine MikuPan${region})
     set(data_include "${MIKUPAN_GENERATED_DIR}/${region}/data_include")
