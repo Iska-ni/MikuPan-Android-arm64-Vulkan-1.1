@@ -1244,6 +1244,12 @@ Page DisplayPage(void)
         "VSync", Fixed("Synchronise presentation to the display refresh."),
         [] { return MikuPan_IsVsync() != 0; },
         [](bool on) { MikuPan_SetVsync(on ? 1 : 0); }));
+#ifdef __ANDROID__
+    rows.push_back(Toggle(
+        "OpenGL ES Test", Fixed("Check OpenGL ES support once at the next start. The game still uses Vulkan."),
+        [] { return mikupan_configuration.renderer.gles_test != 0; },
+        [](bool on) { mikupan_configuration.renderer.gles_test = on ? 1 : 0; }));
+#endif
 
     rows.push_back(Heading("Picture"));
     rows.push_back(Choice(
