@@ -19,6 +19,7 @@
 #include "mikupan/ui/mikupan_ui.h"
 #include "mikupan/ui/mikupan_ui_debug.h"
 #include "mikupan_gpu.h"
+#include "mikupan_gles_test.h"
 #include "mikupan_profiler.h"
 #include "mikupan_renderer_internal.h"
 #include "mikupan_shader.h"
@@ -416,6 +417,17 @@ SDL_AppResult MikuPan_Init()
     mikupan_render.window = MikuPanHost::TakeWindow();
     if (mikupan_render.window == NULL)
     {
+#ifdef __ANDROID__
+        if (mikupan_configuration.renderer.gles_test)
+        {
+            /* Cleared and saved first, so a driver crash cannot loop. */
+            mikupan_configuration.renderer.gles_test = 0;
+            if (MikuPan_SaveConfiguration(NULL))
+            {
+                MikuPan_GLESSelfTest();
+            }
+        }
+#endif
         mikupan_render.window = SDL_CreateWindow(
             "MikuPan",
             desired_window_width,
