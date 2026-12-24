@@ -1,5 +1,10 @@
 #include "mikupan/mikupan_region.h"
 #include "mikupan_gpu.h"
+#ifdef __ANDROID__
+#include "mikupan/glgpu/mikupan_glgpu.h"
+#else
+#define mpgpu_is_gles() 0
+#endif
 
 #include "mikupan/debug/mikupan_logging_c.h"
 #include "mikupan/mikupan_utils.h"
@@ -386,6 +391,19 @@ static int StreamData(MikuPan_GPUBufferKind kind, const void* data,
     }
 
     memcpy(chunk->mapped + chunk->used, data, size);
+    if (mpgpu_is_gles())
+    {
+        /* The GLES backend draws immediately, so the data must be in the
+         * buffer now, not at the end-of-frame flush. */
+        SDL_GPUTransferBufferLocation src = {};
+        src.transfer_buffer = chunk->transfer;
+        src.offset = chunk->used;
+        SDL_GPUBufferRegion dst = {};
+        dst.buffer = chunk->buffer;
+        dst.offset = chunk->used;
+        dst.size = size;
+        SDL_UploadToGPUBuffer(NULL, &src, &dst, false);
+    }
     *out_buffer = chunk->buffer;
     *out_offset = chunk->used;
     chunk->last_frame = g_gpu_frame;
@@ -415,6 +433,10 @@ static void FlushStreamData(void)
 
         SDL_UnmapGPUTransferBuffer(g_device, chunk->transfer);
         chunk->mapped = NULL;
+        if (mpgpu_is_gles())
+        {
+            continue; /* already uploaded by StreamData */
+        }
 
         if (cmd == NULL)
         {
