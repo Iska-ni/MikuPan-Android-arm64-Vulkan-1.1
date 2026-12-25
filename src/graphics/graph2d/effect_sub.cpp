@@ -361,8 +361,6 @@ static void EffectSubApplyScreenEffectPresentationFixes(
     {
         MikuPan_ExpandScreenEffectQuadNoStretch(vertices, vertex_count);
     }
-
-    MikuPan_MatchScreenDitherToRenderResolution(tex, vertices, vertex_count);
 }
 
 static void EffectSubRenderTexturedSpriteVerticesGSAlpha(
@@ -372,11 +370,6 @@ static void EffectSubRenderTexturedSpriteVerticesGSAlpha(
     u_long gs_alpha,
     int nearest_sampler)
 {
-    if (MikuPan_IsScreenDitherHidden(tex))
-    {
-        return;
-    }
-
     if (EffectSubIsLiveFramebufferTexture(tex))
     {
         static const int tri_indices[6] = {0, 2, 1, 1, 2, 3};
