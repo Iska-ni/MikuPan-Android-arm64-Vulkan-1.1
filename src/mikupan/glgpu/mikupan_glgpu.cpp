@@ -420,6 +420,46 @@ void UseContext()
         SDL_GL_MakeCurrent(window, context);
 }
 
+/* Counters for one 5 second window, printed to the log. */
+struct Stats
+{
+    Uint32 frames, draws, passes, pipelines, uniforms, uploads, readbacks;
+    Uint64 upload_bytes, draw_time, upload_time, readback_time, swap_time;
+    Uint64 since;
+} stats;
+
+struct Timed
+{
+    Uint64 &total;
+    const Uint64 start = SDL_GetPerformanceCounter();
+    explicit Timed(Uint64 &t) : total(t) {}
+    ~Timed() { total += SDL_GetPerformanceCounter() - start; }
+};
+
+void ReportStats()
+{
+    const Uint64 now = SDL_GetPerformanceCounter();
+    const Uint64 freq = SDL_GetPerformanceFrequency();
+    stats.frames++;
+    if (stats.since != 0 && now - stats.since < freq * 5)
+        return;
+    if (stats.since != 0)
+    {
+        const double f = stats.frames;
+        const double ms = 1000.0 / freq / f;
+        SDL_Log("GLSTATS per frame: draws %.0f, passes %.0f, pipelines %.0f, "
+                "uniforms %.0f, uploads %.0f (%.0f KB), readbacks %.2f | ms: "
+                "draw %.2f, upload %.2f, readback %.2f, swap %.2f",
+                stats.draws / f, stats.passes / f, stats.pipelines / f,
+                stats.uniforms / f, stats.uploads / f,
+                stats.upload_bytes / 1024.0 / f, stats.readbacks / f,
+                stats.draw_time * ms, stats.upload_time * ms,
+                stats.readback_time * ms, stats.swap_time * ms);
+    }
+    stats = Stats{};
+    stats.since = now;
+}
+
 void Present()
 {
     if (!present_pending)
@@ -430,7 +470,11 @@ void Present()
     gl.glDisable(GL_SCISSOR_TEST);
     gl.glBlitFramebuffer(0, 0, swapchain.w, swapchain.h, 0, swapchain.h,
                          swapchain.w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    SDL_GL_SwapWindow(window);
+    {
+        Timed timed(stats.swap_time);
+        SDL_GL_SwapWindow(window);
+    }
+    ReportStats();
     if (++presented == 120 && stable_callback != nullptr)
         stable_callback();
 }
@@ -506,6 +550,7 @@ void PushUniform(int stage, Uint32 slot, const void *data, Uint32 length)
         return; /* same values are already bound */
     const Uint8 *bytes = static_cast<const Uint8 *>(data);
     u.assign(bytes, bytes + length);
+    stats.uniforms++;
     gl.glBindBuffer(GL_UNIFORM_BUFFER, ubo[0][0]);
     if (ring_head < 0 || ring_head + static_cast<GLintptr>(length) > kRingSize)
     {
@@ -729,6 +774,9 @@ void gl_UploadToGPUBuffer(SDL_GPUCopyPass *copy_pass,
                           const SDL_GPUTransferBufferLocation *source,
                           const SDL_GPUBufferRegion *target, bool cycle)
 {
+    stats.uploads++;
+    stats.upload_bytes += target->size;
+    Timed timed(stats.upload_time);
     Buffer *b = Get(target->buffer);
     const Uint8 *data =
         Get(source->transfer_buffer)->data.data() + source->offset;
@@ -750,6 +798,12 @@ void gl_UploadToGPUBuffer(SDL_GPUCopyPass *copy_pass,
     }
     if (cycle && target->offset == 0 && target->size == b->size)
         gl.glBufferData(GL_COPY_WRITE_BUFFER, b->size, data, GL_DYNAMIC_DRAW);
+    else if (cycle && target->offset == 0)
+    {
+        gl.glBufferData(GL_COPY_WRITE_BUFFER, b->size, nullptr,
+                        GL_DYNAMIC_DRAW);
+        gl.glBufferSubData(GL_COPY_WRITE_BUFFER, 0, target->size, data);
+    }
     else
         gl.glBufferSubData(GL_COPY_WRITE_BUFFER, target->offset, target->size,
                            data);
@@ -822,6 +876,8 @@ void gl_DownloadFromGPUTexture(SDL_GPUCopyPass *,
                                const SDL_GPUTextureRegion *source,
                                const SDL_GPUTextureTransferInfo *target)
 {
+    stats.readbacks++;
+    Timed timed(stats.readback_time);
     Texture *t = Get(source->texture);
     if (t == nullptr || IsDepth(t->format))
         return;
@@ -970,6 +1026,7 @@ SDL_GPURenderPass *gl_BeginGPURenderPass(
     SDL_GPUCommandBuffer *, const SDL_GPUColorTargetInfo *colors, Uint32 count,
     const SDL_GPUDepthStencilTargetInfo *ds)
 {
+    stats.passes++;
     vertex_dirty = true;
     const Texture *color = count ? Get(colors[0].texture) : nullptr;
     const Texture *depth = ds ? Get(ds->texture) : nullptr;
@@ -1016,6 +1073,9 @@ void gl_EndGPURenderPass(SDL_GPURenderPass *) { pipeline = nullptr; }
 void gl_BindGPUGraphicsPipeline(SDL_GPURenderPass *,
                                 SDL_GPUGraphicsPipeline *handle)
 {
+    if (handle != nullptr && reinterpret_cast<Pipeline *>(handle) == pipeline)
+        return;
+    stats.pipelines++;
     vertex_dirty = true;
     pipeline = reinterpret_cast<Pipeline *>(handle);
     const Pipeline &p = *pipeline;
@@ -1153,6 +1213,8 @@ void gl_PushGPUFragmentUniformData(SDL_GPUCommandBuffer *, Uint32 slot,
 void gl_DrawGPUPrimitives(SDL_GPURenderPass *, Uint32 vertices,
                           Uint32 instances, Uint32 first, Uint32)
 {
+    stats.draws++;
+    Timed timed(stats.draw_time);
     if (pipeline == nullptr)
         return;
     ApplyVertexState();
@@ -1162,6 +1224,8 @@ void gl_DrawGPUIndexedPrimitives(SDL_GPURenderPass *, Uint32 count,
                                  Uint32 instances, Uint32 first,
                                  Sint32 vertex_offset, Uint32)
 {
+    stats.draws++;
+    Timed timed(stats.draw_time);
     if (pipeline == nullptr || indices.buffer == nullptr)
         return;
     ApplyVertexState();
