@@ -7,6 +7,8 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <array>
+#include <map>
 #include <vector>
 #include "mikupan_glgpu.h"
 #include "mikupan_glgpu_impl.h"
@@ -19,7 +21,7 @@
     X(glBufferData) X(glBufferSubData) X(glMapBufferRange) X(glUnmapBuffer) X(glClearBufferfi) X(glClearBufferfv) \
     X(glClearBufferiv) X(glColorMask) X(glCompileShader) \
     X(glCopyImageSubData) X(glCreateProgram) X(glCreateShader) X(glCullFace) \
-    X(glDeleteBuffers) X(glFenceSync) X(glClientWaitSync) X(glDeleteSync) X(glFlush) X(glDeleteProgram) X(glDeleteSamplers) \
+    X(glDeleteBuffers) X(glDeleteFramebuffers) X(glFenceSync) X(glClientWaitSync) X(glDeleteSync) X(glFlush) X(glDeleteProgram) X(glDeleteSamplers) \
     X(glDeleteShader) X(glDeleteTextures) X(glDepthFunc) X(glDepthMask) \
     X(glDepthRangef) X(glDisable) X(glDisableVertexAttribArray) \
     X(glDrawArraysInstanced) X(glDrawElementsInstancedBaseVertex) X(glEnable) \
@@ -69,6 +71,10 @@ struct Pipeline
 SDL_Window *window;
 SDL_GLContext context;
 GLuint vao, draw_fbo, read_fbo, ubo[2][4], depth_sampler;
+/* One framebuffer per render target {colour, level, depth}. Reattaching a
+ * shared one makes Mali revalidate it and flush between passes. */
+std::map<std::array<GLuint, 3>, GLuint> pass_fbos;
+GLuint last_pass_fbo;
 Texture swapchain;
 bool present_pending;
 int presented, swap_interval = 1;
@@ -423,7 +429,7 @@ void UseContext()
 /* Counters for one 5 second window, printed to the log. */
 struct Stats
 {
-    Uint32 frames, draws, passes, pipelines, uniforms, uploads, readbacks;
+    Uint32 frames, draws, passes, switches, pipelines, uniforms, uploads, readbacks;
     Uint64 upload_bytes, draw_time, upload_time, readback_time, swap_time;
     Uint64 since;
 } stats;
@@ -447,10 +453,10 @@ void ReportStats()
     {
         const double f = stats.frames;
         const double ms = 1000.0 / freq / f;
-        SDL_Log("GLSTATS per frame: draws %.0f, passes %.0f, pipelines %.0f, "
+        SDL_Log("GLSTATS per frame: draws %.0f, passes %.0f, target switches %.0f, pipelines %.0f, "
                 "uniforms %.0f, uploads %.0f (%.0f KB), readbacks %.2f | ms: "
                 "draw %.2f, upload %.2f, readback %.2f, swap %.2f",
-                stats.draws / f, stats.passes / f, stats.pipelines / f,
+                stats.draws / f, stats.passes / f, stats.switches / f, stats.pipelines / f,
                 stats.uniforms / f, stats.uploads / f,
                 stats.upload_bytes / 1024.0 / f, stats.readbacks / f,
                 stats.draw_time * ms, stats.upload_time * ms,
@@ -701,6 +707,8 @@ void gl_DestroyGPUDevice(SDL_GPUDevice *)
     vertex_dirty = true;
     ring_head = -1;
     downloads.clear();
+    pass_fbos.clear();
+    last_pass_fbo = 0;
     for (auto &stage : uniform_copy)
         for (auto &u : stage)
             u.clear();
@@ -739,7 +747,14 @@ bool gl_WaitAndAcquireGPUSwapchainTexture(SDL_GPUCommandBuffer *,
     if (w > 0 && h > 0 && (w != swapchain.w || h != swapchain.h))
     {
         if (swapchain.id)
+        {
+            /* cached framebuffers may still hold the old texture */
+            for (auto &entry : pass_fbos)
+                gl.glDeleteFramebuffers(1, &entry.second);
+            pass_fbos.clear();
+            last_pass_fbo = 0;
             gl.glDeleteTextures(1, &swapchain.id);
+        }
         swapchain = {0, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, w, h, 1};
         CreateStorage(swapchain, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
     }
@@ -931,6 +946,19 @@ SDL_GPUTexture *gl_CreateGPUTexture(SDL_GPUDevice *,
 }
 void gl_ReleaseGPUTexture(SDL_GPUDevice *, SDL_GPUTexture *texture)
 {
+    if (texture)
+    {
+        const GLuint id = Get(texture)->id;
+        for (auto it = pass_fbos.begin(); it != pass_fbos.end();)
+            if (it->first[0] == id || it->first[2] == id)
+            {
+                gl.glDeleteFramebuffers(1, &it->second);
+                it = pass_fbos.erase(it);
+            }
+            else
+                ++it;
+        last_pass_fbo = 0;
+    }
     Texture *t = Get(texture);
     if (t == nullptr || t == &swapchain)
         return;
@@ -1120,14 +1148,26 @@ SDL_GPURenderPass *gl_BeginGPURenderPass(
     vertex_dirty = true;
     const Texture *color = count ? Get(colors[0].texture) : nullptr;
     const Texture *depth = ds ? Get(ds->texture) : nullptr;
-    Attach(GL_FRAMEBUFFER, draw_fbo, GL_COLOR_ATTACHMENT0,
-           color ? color->id : 0, color ? colors[0].mip_level : 0);
-    Attach(GL_FRAMEBUFFER, draw_fbo, GL_DEPTH_STENCIL_ATTACHMENT, 0, 0);
-    if (depth)
-        Attach(GL_FRAMEBUFFER, draw_fbo,
-               HasStencil(depth->format) ? GL_DEPTH_STENCIL_ATTACHMENT
-                                         : GL_DEPTH_ATTACHMENT,
-               depth->id, 0);
+    const std::array<GLuint, 3> key = {
+        color ? color->id : 0u,
+        color ? static_cast<GLuint>(colors[0].mip_level) : 0u,
+        depth ? depth->id : 0u};
+    GLuint &fbo = pass_fbos[key];
+    if (fbo == 0)
+    {
+        gl.glGenFramebuffers(1, &fbo);
+        Attach(GL_FRAMEBUFFER, fbo, GL_COLOR_ATTACHMENT0, key[0], key[1]);
+        if (depth)
+            Attach(GL_FRAMEBUFFER, fbo,
+                   HasStencil(depth->format) ? GL_DEPTH_STENCIL_ATTACHMENT
+                                             : GL_DEPTH_ATTACHMENT,
+                   depth->id, 0);
+    }
+    else
+        gl.glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (fbo != last_pass_fbo)
+        stats.switches++;
+    last_pass_fbo = fbo;
     const int w = color ? color->w : depth->w;
     const int h = color ? color->h : depth->h;
     gl.glViewport(0, 0, w, h);
