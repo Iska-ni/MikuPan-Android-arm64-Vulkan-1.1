@@ -1,0 +1,359 @@
+diff --git a/resources/lang/de.po b/resources/lang/de.po
+index 86c80d6..0fd9c07 100644
+--- a/resources/lang/de.po
++++ b/resources/lang/de.po
+@@ -720,6 +720,12 @@ msgstr "Beleuchtungsmodus"
+ msgid "Modern pixel lighting or PS2-style vertex lighting."
+ msgstr "Modernes Pixel-Licht oder PS2-artiges Vertex-Licht."
+ 
++msgid "Screen Noise"
++msgstr "Bildrauschen"
++
++msgid "Grain of the noise over the picture. Original keeps the PS2's coarse grain; Render Resolution draws it one pixel fine; Off removes it."
++msgstr "Körnung des Rauschens über dem Bild. Original behält die grobe PS2-Körnung; Renderauflösung zeichnet es pixelfein; Aus entfernt es."
++
+ msgid "Dither Filtering"
+ msgstr "Dither-Filterung"
+ 
+diff --git a/resources/lang/es.po b/resources/lang/es.po
+index c55f880..cda1290 100644
+--- a/resources/lang/es.po
++++ b/resources/lang/es.po
+@@ -720,6 +720,12 @@ msgstr "Modo de iluminación"
+ msgid "Modern pixel lighting or PS2-style vertex lighting."
+ msgstr "Iluminación por píxel moderna o iluminación por vértice al estilo PS2."
+ 
++msgid "Screen Noise"
++msgstr "Ruido de pantalla"
++
++msgid "Grain of the noise over the picture. Original keeps the PS2's coarse grain; Render Resolution draws it one pixel fine; Off removes it."
++msgstr "Grano del ruido sobre la imagen. Original conserva el grano grueso de PS2; Resolución de renderizado lo dibuja a un píxel; Desactivado lo elimina."
++
+ msgid "Dither Filtering"
+ msgstr "Filtrado de tramado"
+ 
+diff --git a/resources/lang/fr.po b/resources/lang/fr.po
+index 7cdd234..06e6e18 100644
+--- a/resources/lang/fr.po
++++ b/resources/lang/fr.po
+@@ -720,6 +720,12 @@ msgstr "Mode d'éclairage"
+ msgid "Modern pixel lighting or PS2-style vertex lighting."
+ msgstr "Éclairage par pixel moderne ou éclairage par sommet de style PS2."
+ 
++msgid "Screen Noise"
++msgstr "Bruit à l'écran"
++
++msgid "Grain of the noise over the picture. Original keeps the PS2's coarse grain; Render Resolution draws it one pixel fine; Off removes it."
++msgstr "Grain du bruit sur l'image. Original conserve le gros grain de la PS2 ; Résolution de rendu le dessine au pixel près ; Désactivé le supprime."
++
+ msgid "Dither Filtering"
+ msgstr "Filtrage de trame"
+ 
+diff --git a/resources/lang/it.po b/resources/lang/it.po
+index 868eb60..e8303e5 100644
+--- a/resources/lang/it.po
++++ b/resources/lang/it.po
+@@ -720,6 +720,12 @@ msgstr "Modalità illuminazione"
+ msgid "Modern pixel lighting or PS2-style vertex lighting."
+ msgstr "Illuminazione pixel moderna o illuminazione vertex in stile PS2."
+ 
++msgid "Screen Noise"
++msgstr "Rumore schermo"
++
++msgid "Grain of the noise over the picture. Original keeps the PS2's coarse grain; Render Resolution draws it one pixel fine; Off removes it."
++msgstr "Grana del rumore sull'immagine. Originale mantiene la grana grossa della PS2; Risoluzione di rendering la disegna fine un pixel; Disattivato la rimuove."
++
+ msgid "Dither Filtering"
+ msgstr "Filtro dithering"
+ 
+diff --git a/src/graphics/graph2d/effect_sub.cpp b/src/graphics/graph2d/effect_sub.cpp
+index b91dc0f..446bc24 100644
+--- a/src/graphics/graph2d/effect_sub.cpp
++++ b/src/graphics/graph2d/effect_sub.cpp
+@@ -361,6 +361,8 @@ static void EffectSubApplyScreenEffectPresentationFixes(
+     {
+         MikuPan_ExpandScreenEffectQuadNoStretch(vertices, vertex_count);
+     }
++
++    MikuPan_MatchScreenDitherToRenderResolution(tex, vertices, vertex_count);
+ }
+ 
+ static void EffectSubRenderTexturedSpriteVerticesGSAlpha(
+@@ -370,6 +372,11 @@ static void EffectSubRenderTexturedSpriteVerticesGSAlpha(
+     u_long gs_alpha,
+     int nearest_sampler)
+ {
++    if (MikuPan_IsScreenDitherHidden(tex))
++    {
++        return;
++    }
++
+     if (EffectSubIsLiveFramebufferTexture(tex))
+     {
+         static const int tri_indices[6] = {0, 2, 1, 1, 2, 3};
+diff --git a/src/mikupan/gameplay/mikupan_effect_compat.cpp b/src/mikupan/gameplay/mikupan_effect_compat.cpp
+index eb153b8..7695599 100644
+--- a/src/mikupan/gameplay/mikupan_effect_compat.cpp
++++ b/src/mikupan/gameplay/mikupan_effect_compat.cpp
+@@ -1,6 +1,7 @@
+ #include "mikupan/mikupan_region.h"
+ #include "mikupan/gameplay/mikupan_effect_compat.h"
+ 
++#include <math.h>
+ #include <string.h>
+ 
+ #include "sce/libgraph.h"
+@@ -8,6 +9,7 @@
+ #include "mikupan/mikupan_config.h"
+ #include "mikupan/rendering/mikupan_renderer.h"
+ #include "mikupan/rendering/mikupan_gpu.h"
++#include "mikupan/ui/mikupan_ui.h"
+ 
+ #define MIKUPAN_GUS_QUEUE_MAX_VERTICES ((600 + 200 + (4 * 80)) * 6)
+ #define MIKUPAN_GUS_QUEUE_MAX_BATCHES 16
+@@ -59,6 +61,12 @@ int MikuPan_IsScreenDitherSoft(const sceGsTex0 *tex)
+            mikupan_configuration.renderer.dither_mode == 1;
+ }
+ 
++int MikuPan_IsScreenDitherHidden(const sceGsTex0 *tex)
++{
++    return mikupan_configuration.renderer.noise_mode == MIKUPAN_NOISE_OFF &&
++           MikuPan_IsScreenDitherTexture(tex);
++}
++
+ void MikuPan_ExpandScreenEffectQuadNoStretch(float *vertices, int vertex_count)
+ {
+     int i;
+@@ -229,6 +237,49 @@ void MikuPan_ApplyScreenDitherPresentationScale(const sceGsTex0 *tex, float *ver
+ }
+ 
+ 
++void MikuPan_MatchScreenDitherToRenderResolution(const sceGsTex0 *tex, float *vertices, int vertex_count)
++{
++    int i;
++    float base_u;
++    float base_v;
++    float tiles_x;
++    float tiles_y;
++    float texture_width;
++    float texture_height;
++
++    if (mikupan_configuration.renderer.noise_mode != MIKUPAN_NOISE_RENDER ||
++        !MikuPan_IsScreenDitherTexture(tex) || vertices == NULL || vertex_count <= 0)
++    {
++        return;
++    }
++
++    texture_width = (float)(1 << tex->TW);
++    texture_height = (float)(1 << tex->TH);
++    tiles_x = (float)MikuPan_GetRenderResolutionWidth() / texture_width;
++    tiles_y = (float)MikuPan_GetRenderResolutionHeight() / texture_height;
++
++    base_u = vertices[0];
++    base_v = vertices[1];
++
++    for (i = 1; i < vertex_count; i++)
++    {
++        base_u = fminf(base_u, vertices[i * 12 + 0]);
++        base_v = fminf(base_v, vertices[i * 12 + 1]);
++    }
++
++    /* Whole texels, so that every pixel centre lands on a texel centre. */
++    base_u = floorf(base_u * texture_width) / texture_width;
++    base_v = floorf(base_v * texture_height) / texture_height;
++
++    /* Derived from the final position, so it also holds for quads that do not
++     * start exactly at the edge of the render target. */
++    for (i = 0; i < vertex_count; i++)
++    {
++        float *vertex = vertices + i * 12;
++        vertex[0] = base_u + (vertex[8] + 1.0f) * 0.5f * tiles_x;
++        vertex[1] = base_v + (1.0f - vertex[9]) * 0.5f * tiles_y;
++    }
++}
+ 
+ int MikuPan_TryScreenNegativeOverlay(u_char r, u_char g, u_char b, u_char alp, u_char alp2)
+ {
+diff --git a/src/mikupan/gameplay/mikupan_effect_compat.h b/src/mikupan/gameplay/mikupan_effect_compat.h
+index 7612c4a..d188d56 100644
+--- a/src/mikupan/gameplay/mikupan_effect_compat.h
++++ b/src/mikupan/gameplay/mikupan_effect_compat.h
+@@ -19,8 +19,10 @@ void MikuPan_DrawQueuedGusObjects(void);
+ int MikuPan_IsScreenDitherTexture(const sceGsTex0 *tex);
+ int MikuPan_GetScreenDitherNearestSampler(const sceGsTex0 *tex, int original_nearest_sampler);
+ int MikuPan_IsScreenDitherSoft(const sceGsTex0 *tex);
++int MikuPan_IsScreenDitherHidden(const sceGsTex0 *tex);
+ void MikuPan_ApplyScreenDitherPresentationScale(const sceGsTex0 *tex, float *vertices, int vertex_count);
+ void MikuPan_ExpandScreenEffectQuadNoStretch(float *vertices, int vertex_count);
++void MikuPan_MatchScreenDitherToRenderResolution(const sceGsTex0 *tex, float *vertices, int vertex_count);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/mikupan/mikupan_basictypes.h b/src/mikupan/mikupan_basictypes.h
+index af3f8c1..4e0955f 100644
+--- a/src/mikupan/mikupan_basictypes.h
++++ b/src/mikupan/mikupan_basictypes.h
+@@ -113,6 +113,7 @@ typedef struct
+     int aspect_mode;     /* MikuPan_AspectMode */
+     float aspect_custom; /* width / height, used when aspect_mode is CUSTOM */
+     int smooth_2d;
++    int noise_mode; /* MikuPan_NoiseMode */
+ } MikuPan_ConfigRenderer;
+ 
+ /* Apply a window display mode to the SDL window.
+@@ -149,6 +150,17 @@ enum MikuPan_AspectMode
+     MIKUPAN_ASPECT_CUSTOM = 6,
+ };
+ 
++/* Grain size of the full-screen noise overlay. ORIGINAL keeps the grain the
++ * PS2 picture had, however large the render target is; RENDER makes one noise
++ * texel cover one pixel of the render target; OFF does not draw it. */
++enum MikuPan_NoiseMode
++{
++    MIKUPAN_NOISE_ORIGINAL = 0,
++    MIKUPAN_NOISE_RENDER = 1,
++    MIKUPAN_NOISE_OFF = 2,
++    MIKUPAN_NOISE_MODE_COUNT = 3,
++};
++
+ enum MikuPan_FinderViewportMaskMode
+ {
+     MIKUPAN_FINDER_VIEWPORT_MASK_BLACK = 0,
+diff --git a/src/mikupan/mikupan_config.cpp b/src/mikupan/mikupan_config.cpp
+index f516f6d..f779477 100644
+--- a/src/mikupan/mikupan_config.cpp
++++ b/src/mikupan/mikupan_config.cpp
+@@ -237,6 +237,8 @@ static void MikuPan_ConfigurationValidateRenderer(
+ 
+     /* Older test builds used 1=Linear and 2=Soft. Both now collapse to Soft. */
+     renderer->dither_mode = renderer->dither_mode <= 0 ? 0 : 1;
++    renderer->noise_mode = MikuPan_ConfigClampIndex(
++        renderer->noise_mode, MIKUPAN_NOISE_MODE_COUNT, MIKUPAN_NOISE_ORIGINAL);
+     renderer->smooth_2d = renderer->smooth_2d ? 1 : 0;
+     renderer->hd_font_textures = renderer->hd_font_textures ? 1 : 0;
+ 
+diff --git a/src/mikupan/mikupan_config_ini.cpp b/src/mikupan/mikupan_config_ini.cpp
+index a82cefd..0f7c838 100644
+--- a/src/mikupan/mikupan_config_ini.cpp
++++ b/src/mikupan/mikupan_config_ini.cpp
+@@ -199,6 +199,7 @@ bool TryLoadConfigurationFile(const std::filesystem::path& path)
+     ApplyValue(ini, "renderer", "hdr_paper_white", mikupan_configuration.renderer.hdr_paper_white);
+     ApplyValue(ini, "renderer", "hdr_peak_luminance", mikupan_configuration.renderer.hdr_peak_luminance);
+     ApplyValue(ini, "renderer", "dither_mode", mikupan_configuration.renderer.dither_mode);
++    ApplyValue(ini, "renderer", "noise_mode", mikupan_configuration.renderer.noise_mode);
+     ApplyValue(ini, "renderer", "smooth_2d", mikupan_configuration.renderer.smooth_2d);
+     ApplyString(ini, "renderer", "gpu_driver",
+                 mikupan_configuration.renderer.gpu_driver,
+@@ -436,6 +437,7 @@ bool TrySaveConfigurationFile(const std::filesystem::path& path)
+     SetValue(ini, "renderer", "hdr_paper_white", mikupan_configuration.renderer.hdr_paper_white);
+     SetValue(ini, "renderer", "hdr_peak_luminance", mikupan_configuration.renderer.hdr_peak_luminance);
+     SetValue(ini, "renderer", "dither_mode", mikupan_configuration.renderer.dither_mode);
++    SetValue(ini, "renderer", "noise_mode", mikupan_configuration.renderer.noise_mode);
+     SetValue(ini, "renderer", "smooth_2d", mikupan_configuration.renderer.smooth_2d);
+     ini.sections["renderer"]["gpu_driver"] =
+         mikupan_configuration.renderer.gpu_driver;
+diff --git a/src/mikupan/ui/mikupan_rml_options.cpp b/src/mikupan/ui/mikupan_rml_options.cpp
+index f68f8c5..b0a9198 100644
+--- a/src/mikupan/ui/mikupan_rml_options.cpp
++++ b/src/mikupan/ui/mikupan_rml_options.cpp
+@@ -1365,12 +1365,21 @@ Page GraphicsPage(void)
+         {"Pixel (Modern)", "Vertex (PS2)"}, [] { return MikuPan_GetLightingMode(); },
+         [](int mode) { MikuPan_SetLightingMode(mode); }));
+     rows.push_back(ListChoice(
++        "Screen Noise",
++        Fixed("Grain of the noise over the picture. Original keeps the PS2's coarse grain; "
++              "Render Resolution draws it one pixel fine; Off removes it."),
++        [] { return MikuPan_GetNoiseModeOptionCount(); },
++        [](int index) { return MikuPan_GetNoiseModeOptionLabel(index); },
++        [] { return MikuPan_GetSelectedNoiseModeOption(); },
++        [](int index) { (void) MikuPan_SelectNoiseModeOption(index); }));
++    rows.push_back(When(ListChoice(
+         "Dither Filtering",
+         Fixed("Native keeps the PS2 dither texture crisp. Soft smooths it for modern displays."),
+         [] { return MikuPan_GetDitherModeOptionCount(); },
+         [](int index) { return MikuPan_GetDitherModeOptionLabel(index); },
+         [] { return MikuPan_GetSelectedDitherModeOption(); },
+-        [](int index) { (void) MikuPan_SelectDitherModeOption(index); }));
++        [](int index) { (void) MikuPan_SelectDitherModeOption(index); }),
++        [] { return MikuPan_GetSelectedNoiseModeOption() != MIKUPAN_NOISE_OFF; }));
+ 
+     rows.push_back(Heading("Camera Obscura"));
+     rows.push_back(Choice(
+diff --git a/src/mikupan/ui/mikupan_ui.h b/src/mikupan/ui/mikupan_ui.h
+index 0af7a85..a6d1545 100644
+--- a/src/mikupan/ui/mikupan_ui.h
++++ b/src/mikupan/ui/mikupan_ui.h
+@@ -105,6 +105,10 @@ int MikuPan_GetDitherModeOptionCount(void);
+ int MikuPan_GetSelectedDitherModeOption(void);
+ const char *MikuPan_GetDitherModeOptionLabel(int index);
+ int MikuPan_SelectDitherModeOption(int index);
++int MikuPan_GetNoiseModeOptionCount(void);
++int MikuPan_GetSelectedNoiseModeOption(void);
++const char *MikuPan_GetNoiseModeOptionLabel(int index);
++int MikuPan_SelectNoiseModeOption(int index);
+ int MikuPan_GetThemeOptionCount(void);
+ int MikuPan_GetSelectedThemeOption(void);
+ const char *MikuPan_GetThemeOptionLabel(int index);
+diff --git a/src/mikupan/ui/mikupan_ui_settings.cpp b/src/mikupan/ui/mikupan_ui_settings.cpp
+index 7253553..3807277 100644
+--- a/src/mikupan/ui/mikupan_ui_settings.cpp
++++ b/src/mikupan/ui/mikupan_ui_settings.cpp
+@@ -1230,6 +1230,18 @@ void MikuPan_UiSettingsRender(void)
+             igCombo_Str_arr("Lighting Mode", &mikupan_configuration.renderer.lighting_mode,
+                             display_lighting_modes, 2, -1);
+ 
++            const char* noise_modes[MIKUPAN_NOISE_MODE_COUNT];
++            for (int i = 0; i < MIKUPAN_NOISE_MODE_COUNT; i++)
++            {
++                noise_modes[i] = MikuPan_GetNoiseModeOptionLabel(i);
++            }
++            int noise_mode = MikuPan_GetSelectedNoiseModeOption();
++            if (igCombo_Str_arr("Screen Noise", &noise_mode, noise_modes,
++                                MIKUPAN_NOISE_MODE_COUNT, -1))
++            {
++                MikuPan_SelectNoiseModeOption(noise_mode);
++            }
++
+             MikuPan_UiDitherModeCombo();
+             igTextDisabled("Save Configuration to keep Dither Filtering after restart.");
+ 
+@@ -2412,6 +2424,39 @@ int MikuPan_SelectDitherModeOption(int index)
+     return 1;
+ }
+ 
++int MikuPan_GetNoiseModeOptionCount(void)
++{
++    return MIKUPAN_NOISE_MODE_COUNT;
++}
++
++int MikuPan_GetSelectedNoiseModeOption(void)
++{
++    return mikupan_configuration.renderer.noise_mode;
++}
++
++const char* MikuPan_GetNoiseModeOptionLabel(int index)
++{
++    static const char* const labels[MIKUPAN_NOISE_MODE_COUNT] = {
++        "Original (PS2)", "Render Resolution", "Off"};
++    if (index < 0 || index >= MIKUPAN_NOISE_MODE_COUNT)
++    {
++        return NULL;
++    }
++
++    return labels[index];
++}
++
++int MikuPan_SelectNoiseModeOption(int index)
++{
++    if (index < 0 || index >= MIKUPAN_NOISE_MODE_COUNT)
++    {
++        return 0;
++    }
++
++    mikupan_configuration.renderer.noise_mode = index;
++    return 1;
++}
++
+ int MikuPan_GetThemeOptionCount(void)
+ {
+     return MIKUPAN_UI_THEME_COUNT;
