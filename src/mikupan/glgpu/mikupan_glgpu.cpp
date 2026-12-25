@@ -19,7 +19,7 @@
     X(glBufferData) X(glBufferSubData) X(glMapBufferRange) X(glUnmapBuffer) X(glClearBufferfi) X(glClearBufferfv) \
     X(glClearBufferiv) X(glColorMask) X(glCompileShader) \
     X(glCopyImageSubData) X(glCreateProgram) X(glCreateShader) X(glCullFace) \
-    X(glDeleteBuffers) X(glDeleteProgram) X(glDeleteSamplers) \
+    X(glDeleteBuffers) X(glFenceSync) X(glClientWaitSync) X(glDeleteSync) X(glFlush) X(glDeleteProgram) X(glDeleteSamplers) \
     X(glDeleteShader) X(glDeleteTextures) X(glDepthFunc) X(glDepthMask) \
     X(glDepthRangef) X(glDisable) X(glDisableVertexAttribArray) \
     X(glDrawArraysInstanced) X(glDrawElementsInstancedBaseVertex) X(glEnable) \
@@ -565,6 +565,69 @@ void PushUniform(int stage, Uint32 slot, const void *data, Uint32 length)
     }
     WriteUniform(stage, slot);
 }
+/* A texture readback waiting in a pixel buffer. Reading straight into CPU
+ * memory would stall until the GPU had drawn everything queued before it. */
+struct Download
+{
+    GLuint pbo;
+    Uint64 number;
+    Transfer *transfer;
+    size_t offset;
+    int w, h, row;
+    SDL_GPUTextureFormat format;
+};
+struct Fence
+{
+    GLsync sync;
+    Uint64 last_download;
+};
+std::vector<Download> downloads;
+Uint64 download_count = 0;
+
+void FinishDownloads(Uint64 up_to)
+{
+    size_t done = 0;
+    for (; done < downloads.size() && downloads[done].number <= up_to; done++)
+    {
+        const Download &d = downloads[done];
+        gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, d.pbo);
+        const Uint8 *pixels = static_cast<const Uint8 *>(gl.glMapBufferRange(
+            GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(d.w) * d.h * 4,
+            GL_MAP_READ_BIT));
+        if (pixels)
+        {
+            Uint8 *out = d.transfer->data.data() + d.offset;
+            const bool single = d.format == SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+            const bool swap = IsBGRA(d.format);
+            for (int y = 0; y < d.h; y++)
+                for (int x = 0; x < d.w; x++)
+                {
+                    const Uint8 *p =
+                        &pixels[(static_cast<size_t>(y) * d.w + x) * 4];
+                    const size_t at = static_cast<size_t>(y) * d.row + x;
+                    if (single)
+                        out[at] = p[0];
+                    else
+                    {
+                        out[at * 4 + 0] = p[swap ? 2 : 0];
+                        out[at * 4 + 1] = p[1];
+                        out[at * 4 + 2] = p[swap ? 0 : 2];
+                        out[at * 4 + 3] = p[3];
+                    }
+                }
+            gl.glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+        }
+        gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        gl.glDeleteBuffers(1, &d.pbo);
+    }
+    downloads.erase(downloads.begin(), downloads.begin() + done);
+}
+
+bool gl_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer *)
+{
+    Present();
+    return true;
+}
 } // namespace
 
 static int gles_enabled;
@@ -642,6 +705,7 @@ void gl_DestroyGPUDevice(SDL_GPUDevice *)
     enabled_attributes = 0;
     vertex_dirty = true;
     ring_head = -1;
+    downloads.clear();
     for (auto &stage : uniform_copy)
         for (auto &u : stage)
             u.clear();
@@ -700,24 +764,54 @@ SDL_GPUCommandBuffer *gl_AcquireGPUCommandBuffer(SDL_GPUDevice *)
     UseContext();
     return Dummy<SDL_GPUCommandBuffer>();
 }
-bool gl_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer *)
-{
-    Present();
-    return true;
-}
+bool gl_CancelGPUCommandBuffer(SDL_GPUCommandBuffer *) { return true; }
+
 SDL_GPUFence *gl_SubmitGPUCommandBufferAndAcquireFence(SDL_GPUCommandBuffer *)
 {
+    Fence *f = new Fence{gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0),
+                         download_count};
+    gl.glFlush();
     Present();
-    return Dummy<SDL_GPUFence>(); /* readbacks have already completed */
+    return reinterpret_cast<SDL_GPUFence *>(f);
 }
-bool gl_CancelGPUCommandBuffer(SDL_GPUCommandBuffer *) { return true; }
-bool gl_QueryGPUFence(SDL_GPUDevice *, SDL_GPUFence *) { return true; }
-bool gl_WaitForGPUFences(SDL_GPUDevice *, bool, SDL_GPUFence *const *, Uint32)
+
+bool gl_QueryGPUFence(SDL_GPUDevice *, SDL_GPUFence *handle)
 {
+    const Fence *f = reinterpret_cast<const Fence *>(handle);
+    return gl.glClientWaitSync(f->sync, 0, 0) != GL_TIMEOUT_EXPIRED;
+}
+
+bool gl_WaitForGPUFences(SDL_GPUDevice *, bool, SDL_GPUFence *const *fences,
+                         Uint32 count)
+{
+    Timed timed(stats.readback_time);
+    for (Uint32 i = 0; i < count; i++)
+    {
+        const Fence *f = reinterpret_cast<const Fence *>(fences[i]);
+        while (gl.glClientWaitSync(f->sync, GL_SYNC_FLUSH_COMMANDS_BIT,
+                                   1000000000ull)
+               == GL_TIMEOUT_EXPIRED)
+        {
+        }
+        FinishDownloads(f->last_download);
+    }
     return true;
 }
-void gl_ReleaseGPUFence(SDL_GPUDevice *, SDL_GPUFence *) {}
-bool gl_WaitForGPUIdle(SDL_GPUDevice *) { return true; }
+
+void gl_ReleaseGPUFence(SDL_GPUDevice *, SDL_GPUFence *handle)
+{
+    Fence *f = reinterpret_cast<Fence *>(handle);
+    if (f == nullptr)
+        return;
+    gl.glDeleteSync(f->sync);
+    delete f;
+}
+
+bool gl_WaitForGPUIdle(SDL_GPUDevice *)
+{
+    FinishDownloads(download_count);
+    return true;
+}
 
 /* --- buffers ------------------------------------------------------------ */
 SDL_GPUBuffer *gl_CreateGPUBuffer(SDL_GPUDevice *,
@@ -756,6 +850,12 @@ SDL_GPUTransferBuffer *gl_CreateGPUTransferBuffer(
 }
 void gl_ReleaseGPUTransferBuffer(SDL_GPUDevice *, SDL_GPUTransferBuffer *t)
 {
+    for (size_t i = downloads.size(); i-- > 0;)
+        if (downloads[i].transfer == Get(t))
+        {
+            gl.glDeleteBuffers(1, &downloads[i].pbo);
+            downloads.erase(downloads.begin() + i);
+        }
     delete Get(t);
 }
 void *gl_MapGPUTransferBuffer(SDL_GPUDevice *, SDL_GPUTransferBuffer *t, bool)
@@ -883,30 +983,20 @@ void gl_DownloadFromGPUTexture(SDL_GPUCopyPass *,
         return;
     const int w = source->w, h = source->h;
     const int row = target->pixels_per_row ? target->pixels_per_row : w;
-    Uint8 *out = Get(target->transfer_buffer)->data.data() + target->offset;
-    /* RGBA bytes are the one read format ES always accepts. */
-    std::vector<Uint8> pixels(static_cast<size_t>(w) * h * 4);
+    GLuint pbo = 0;
+    gl.glGenBuffers(1, &pbo);
+    gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    gl.glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(w) * h * 4,
+                    nullptr, GL_STREAM_READ);
     Attach(GL_READ_FRAMEBUFFER, read_fbo, GL_COLOR_ATTACHMENT0, t->id,
            source->mip_level);
+    /* RGBA bytes are the one read format ES always accepts. */
     gl.glReadPixels(source->x, source->y, w, h, GL_RGBA, GL_UNSIGNED_BYTE,
-                    pixels.data());
-    const bool single = t->format == SDL_GPU_TEXTUREFORMAT_R8_UNORM;
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-        {
-            const Uint8 *p = &pixels[(static_cast<size_t>(y) * w + x) * 4];
-            const size_t at = static_cast<size_t>(y) * row + x;
-            if (single)
-                out[at] = p[0];
-            else
-            {
-                const bool swap = IsBGRA(t->format);
-                out[at * 4 + 0] = p[swap ? 2 : 0];
-                out[at * 4 + 1] = p[1];
-                out[at * 4 + 2] = p[swap ? 0 : 2];
-                out[at * 4 + 3] = p[3];
-            }
-        }
+                    nullptr);
+    gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    downloads.push_back({pbo, ++download_count,
+                         Get(target->transfer_buffer), target->offset, w, h,
+                         row, t->format});
 }
 void gl_CopyGPUTextureToTexture(SDL_GPUCopyPass *,
                                 const SDL_GPUTextureLocation *from,
