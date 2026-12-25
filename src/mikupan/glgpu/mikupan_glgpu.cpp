@@ -623,11 +623,6 @@ void FinishDownloads(Uint64 up_to)
     downloads.erase(downloads.begin(), downloads.begin() + done);
 }
 
-bool gl_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer *)
-{
-    Present();
-    return true;
-}
 } // namespace
 
 static int gles_enabled;
@@ -763,6 +758,11 @@ SDL_GPUCommandBuffer *gl_AcquireGPUCommandBuffer(SDL_GPUDevice *)
 {
     UseContext();
     return Dummy<SDL_GPUCommandBuffer>();
+}
+bool gl_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer *)
+{
+    Present();
+    return true;
 }
 bool gl_CancelGPUCommandBuffer(SDL_GPUCommandBuffer *) { return true; }
 
