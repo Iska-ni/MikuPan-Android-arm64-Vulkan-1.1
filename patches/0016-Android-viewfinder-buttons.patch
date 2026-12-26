@@ -1,0 +1,92 @@
+diff --git a/src/mikupan/host/touchpad.cpp b/src/mikupan/host/touchpad.cpp
+index 0033c23..220536b 100644
+--- a/src/mikupan/host/touchpad.cpp
++++ b/src/mikupan/host/touchpad.cpp
+@@ -522,14 +522,19 @@ void Place(float k)
+     const float mid = (left + right) * 0.5f;
+     const float sw = u * 0.24f * k;
+     const float sh = u * 0.10f * k;
+-    AddKey(kSelect, mid - u * 0.18f, top + u * 0.07f, sw, sh, "SELECT",
+-           SDL_GAMEPAD_BUTTON_BACK, -1);
+-    AddKey(kStart, mid + u * 0.18f, top + u * 0.07f, sw, sh, "START",
+-           SDL_GAMEPAD_BUTTON_START, -1);
+-    if (g_context != MIKUPAN_TOUCH_CONTEXT_MENU)
+-    {
+-        AddKey(kPad, mid + u * 0.17f, top + u * 0.22f, u * 0.16f * k,
+-               u * 0.09f * k, g_force_pad ? "BACK" : "PAD", -1, -1);
++    // The viewfinder stays clear of menu keys. The full gamepad keeps them,
++    // so there is always a way back out of it.
++    if (g_context != MIKUPAN_TOUCH_CONTEXT_FINDER || GamepadLayout())
++    {
++        AddKey(kSelect, mid - u * 0.18f, top + u * 0.07f, sw, sh, "SELECT",
++               SDL_GAMEPAD_BUTTON_BACK, -1);
++        AddKey(kStart, mid + u * 0.18f, top + u * 0.07f, sw, sh, "START",
++               SDL_GAMEPAD_BUTTON_START, -1);
++        if (g_context != MIKUPAN_TOUCH_CONTEXT_MENU)
++        {
++            AddKey(kPad, mid + u * 0.17f, top + u * 0.22f, u * 0.16f * k,
++                   u * 0.09f * k, g_force_pad ? "BACK" : "PAD", -1, -1);
++        }
+     }
+     Add(kHide, MIKUPAN_TOUCH_TOGGLE, mid, top + u * 0.22f, u * 0.08f, u * 0.08f, "");
+     g_controls.back().radius = u * 0.06f;
+diff --git a/src/mikupan/io/mikupan_controller.cpp b/src/mikupan/io/mikupan_controller.cpp
+index b5b5ab5..72d49d3 100644
+--- a/src/mikupan/io/mikupan_controller.cpp
++++ b/src/mikupan/io/mikupan_controller.cpp
+@@ -1205,6 +1205,30 @@ void MikuPan_TouchUpdateContext(void)
+     MikuPanTouch_SetContext(context, interact);
+ }
+ 
++/* The touch FILM button: equips the next bonus function the player owns.
++ * func_sub[i] is 2 when owned and 3 when equipped. */
++static void MikuPan_CycleSubFunction()
++{
++    const int current =
++        cam_custom_wrk.set_sub < 5 ? cam_custom_wrk.set_sub : -1;
++
++    for (int step = 1; step <= 5; step++)
++    {
++        const int next = (current + step) % 5;
++        if (cam_custom_wrk.func_sub[next] < 2)
++        {
++            continue;
++        }
++        if (current >= 0 && current != next)
++        {
++            cam_custom_wrk.func_sub[current] = 2;
++        }
++        cam_custom_wrk.func_sub[next] = 3;
++        cam_custom_wrk.set_sub = next;
++        return;
++    }
++}
++
+ static void MikuPan_ApplySpecialActions(int *pressed_buttons,
+                                         const bool *key_states,
+                                         int touch)
+@@ -1225,6 +1249,14 @@ static void MikuPan_ApplySpecialActions(int *pressed_buttons,
+         runtime_wheel_steps++;
+     }
+ 
++    static bool touch_film_was_down = false;
++    const bool touch_film = (touch & MIKUPAN_TOUCH_DO_FILM) != 0;
++    if (touch_film && !touch_film_was_down && MikuPan_IsFinderInputMode())
++    {
++        MikuPan_CycleSubFunction();
++    }
++    touch_film_was_down = touch_film;
++
+     int down[MIKUPAN_SPECIAL_ACTION_COUNT] = {};
+     int activated[MIKUPAN_SPECIAL_ACTION_COUNT] = {};
+     for (int i = 0; i < MIKUPAN_SPECIAL_ACTION_COUNT; i++)
+@@ -1245,9 +1277,6 @@ static void MikuPan_ApplySpecialActions(int *pressed_buttons,
+             case MIKUPAN_SPECIAL_ACTION_TAKE_PHOTO:
+                 touch_bit = MIKUPAN_TOUCH_DO_SHUTTER;
+                 break;
+-            case MIKUPAN_SPECIAL_ACTION_FILM_NEXT:
+-                touch_bit = MIKUPAN_TOUCH_DO_FILM;
+-                break;
+             case MIKUPAN_SPECIAL_ACTION_SPECIAL_ABILITY:
+                 touch_bit = MIKUPAN_TOUCH_DO_ABILITY;
+                 break;
